@@ -18,12 +18,12 @@ import {
   createMoverAnimStateMachine,
 } from "@opengeoworld/engine/controls";
 import type { MoverAnimLocomotionState } from "@opengeoworld/engine/controls";
-import { Vector3 } from "three";
+import { BoxGeometry, Mesh, MeshStandardMaterial, Vector3 } from "three";
 import { createDrone, type Drone } from "@/lib/drone";
 import { createWater, type Water } from "@/lib/water";
 import { createGame, BASE_PATH } from "@/lib/utils";
-import { loadCurrentPlace } from "@/lib/place";
-import { gameStore, setStarted, setPaused, setFlying } from "@/lib/game-store";
+import { DRONE_START_HEIGHT, loadCurrentPlace } from "@/lib/place";
+import { gameStore, setStarted, setPaused, setFlying, setChestFound } from "@/lib/game-store";
 
 // --- Input definitions ---
 const GAMEPLAY_INPUTS = {
@@ -164,6 +164,7 @@ export class GameScript {
   private space: Space | null = null;
   private cleanup: (() => void) | null = null;
   private _player: AvatarComponent | null = null;
+  private chest: Mesh | null = null;
 
   // Control primitives
   private inputs: ReturnType<typeof createInputs<typeof GAMEPLAY_INPUTS>> | null = null;
@@ -403,6 +404,7 @@ export class GameScript {
 
     this.setActive(true);
     setStarted(true);
+    this.placeChest();
     this.space.start();
     // Drone start: once the camera is live (starting resets its distance), set the overview:
     // camera behind and above the drone, looking down onto the place.
@@ -477,7 +479,30 @@ export class GameScript {
   };
 
   // Called every frame when game is running (via space.use)
+  /** Gold chest a few metres east of the spawn. Trosor trial only. */
+  private placeChest() {
+    if (this.chest || !this._player?.parent) return;
+    const mesh = new Mesh(
+      new BoxGeometry(0.9, 0.55, 0.55),
+      new MeshStandardMaterial({ color: 0xd4a017, metalness: 0.45, roughness: 0.35 }),
+    );
+    mesh.position.copy(this._player.position);
+    if (this.flying) mesh.position.y -= DRONE_START_HEIGHT;
+    mesh.position.x += 8;
+    mesh.position.y += 0.35;
+    this._player.parent.add(mesh);
+    this.chest = mesh;
+    setChestFound(false);
+  }
+
   onUpdate = (dt: number) => {
+    if (this.chest && this._player && !gameStore.state.chestFound) {
+      if (this._player.position.distanceTo(this.chest.position) < 1.8) {
+        this.chest.parent?.remove(this.chest);
+        this.chest = null;
+        setChestFound(true);
+      }
+    }
     this.postPosition(dt);
     if (this.drone && this._player) {
       const dir = Camera.current?.getWorldDirection(new Vector3());

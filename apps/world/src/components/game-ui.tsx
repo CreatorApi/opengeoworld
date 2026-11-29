@@ -63,12 +63,29 @@ function FlyIndicator() {
   );
 }
 
+function ChestAndCredits() {
+  const state = useStore(gameStore);
+  if (!state.started) return null;
+
+  return (
+    <div className="fixed bottom-2 left-2 right-2 z-40 pointer-events-none text-center text-[11px] leading-snug text-white/90">
+      <div className="mb-1 inline-block rounded-full bg-black/55 px-3 py-1">
+        {state.chestFound ? "Coffre trouvé" : "Coffre doré : quelques mètres à l’est du départ"}
+      </div>
+      <div className="rounded bg-black/45 px-2 py-1">
+        OpenGeoWorld © 2026 Urban Geo Analytics, MIT · awe © 2026 oncyberio, MIT · IGN, Licence Ouverte · © OpenStreetMap
+      </div>
+    </div>
+  );
+}
+
 export function GameUI() {
   return (
     <>
       <StartScreen />
       <PauseIndicator />
       <FlyIndicator />
+      <ChestAndCredits />
       <JumpButton />
     </>
   );
