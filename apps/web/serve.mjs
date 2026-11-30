@@ -109,6 +109,8 @@ const json = (res, code, obj) => res.writeHead(code, { 'Content-Type': 'applicat
 const dropPlayers = new Map();
 // One podium per drop. Rank is computed here from the points, highest first.
 const dropPodiums = new Map();
+// Diamond packs picked up during a Drop. Memory only, not a wallet credit.
+const dropBaskets = new Map();
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -147,6 +149,17 @@ function sanitizePodium(text) {
   });
 }
 
+function sanitizeBasket(text) {
+  let raw;
+  try { raw = JSON.parse(text); } catch { return null; }
+  const username = String(raw?.username ?? '').replace(/[<>&]/g, '').trim().slice(0, 40);
+  const name = String(raw?.name ?? raw?.displayName ?? username).replace(/[<>&]/g, '').trim().slice(0, 40);
+  const diamonds = Number(raw?.diamonds);
+  const id = String(raw?.id ?? '').replace(/[<>&]/g, '').trim().slice(0, 40);
+  if (!id || !name || !Number.isFinite(diamonds)) return null;
+  return { id, name, diamonds: Math.max(0, Math.min(1_000_000, Math.round(diamonds))) };
+}
+
 function rankPodium(players) {
   return players
     .slice()
@@ -170,6 +183,22 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST') {
       dropPlayers.set(drop, sanitizePlayers(await readBody(req)));
       return json(res, 200, { ok: true });
+    }
+    res.writeHead(405).end();
+    return;
+  }
+  if (requestUrl.pathname === '/api/drop-basket') {
+    const drop = (requestUrl.searchParams.get('drop') || '').slice(0, 80);
+    if (!drop) return json(res, 400, { error: 'drop' });
+    const current = dropBaskets.get(drop) ?? [];
+    if (req.method === 'GET') return json(res, 200, current);
+    if (req.method === 'POST') {
+      const entry = sanitizeBasket(await readBody(req));
+      if (!entry) return json(res, 400, { error: 'entry' });
+      if (!current.some((row) => row.id === entry.id)) current.push(entry);
+      const kept = current.slice(-40);
+      dropBaskets.set(drop, kept);
+      return json(res, 200, kept);
     }
     res.writeHead(405).end();
     return;

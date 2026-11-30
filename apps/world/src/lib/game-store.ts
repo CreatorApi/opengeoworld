@@ -17,8 +17,10 @@ interface GameState {
   /** Blows still needed with the current power. */
   pickaxeBlowsLeft: number;
   pickaxeNear: boolean;
-  /** Large line after the breaker picks up the creator chest. Traps stay silent. */
+  /** Large line after a player picks up a diamond pack. Visible to everyone in the Drop. */
   foundBanner: string | null;
+  /** Packs picked up during this Drop. Session only, not a wallet credit. */
+  basket: { id: string; name: string; diamonds: number }[];
   /** Ranked by points after the creator chest. The session stays open. */
   podium: { place: number; name: string; points: number }[] | null;
   /** Waiting room: walk on the chosen decoration, not in the city. */
@@ -40,6 +42,7 @@ export const gameStore = new Store<GameState>({
   pickaxeBlowsLeft: 0,
   pickaxeNear: false,
   foundBanner: null,
+  basket: [],
   podium: null,
   lobby: false,
   zoneIntro: null,
@@ -79,6 +82,10 @@ export function setZoneIntro(zoneIntro: { creator: string; zone: string } | null
 
 export function setFoundBanner(foundBanner: string | null) {
   gameStore.update({ foundBanner });
+}
+
+export function setBasket(basket: { id: string; name: string; diamonds: number }[]) {
+  gameStore.update({ basket });
 }
 
 export function setPodium(podium: { place: number; name: string; points: number }[] | null) {

@@ -18,14 +18,14 @@ import {
   createMoverAnimStateMachine,
 } from "@opengeoworld/engine/controls";
 import type { MoverAnimLocomotionState } from "@opengeoworld/engine/controls";
-import { BoxGeometry, ConeGeometry, CylinderGeometry, Group, Mesh, MeshStandardMaterial, OctahedronGeometry, Vector3 } from "three";
+import { BoxGeometry, ConeGeometry, CylinderGeometry, Euler, Group, Mesh, MeshStandardMaterial, Object3D, OctahedronGeometry, Quaternion, Vector3 } from "three";
 import { createDrone, type Drone } from "@/lib/drone";
 import { createWater, type Water } from "@/lib/water";
 import { createGame, BASE_PATH } from "@/lib/utils";
 import { DRONE_START_HEIGHT, loadCurrentPlace } from "@/lib/place";
 import { playChestHit } from "@/lib/chest-hit-sound";
 import { selectLobbyTheme } from "@/lib/lobby-themes";
-import { gameStore, setStarted, setPaused, setFlying, setChestFound, setPickupMode, setGroundPower, setPickaxe, setFoundBanner, setPodium, setLobby, setZoneIntro } from "@/lib/game-store";
+import { gameStore, setStarted, setPaused, setFlying, setChestFound, setPickupMode, setGroundPower, setPickaxe, setFoundBanner, setBasket, setPodium, setLobby, setZoneIntro } from "@/lib/game-store";
 
 // --- Input definitions ---
 const GAMEPLAY_INPUTS = {
@@ -180,11 +180,20 @@ export class GameScript {
   private chests: { mesh: Mesh; target: boolean; blows: number; shake: number }[] = [];
   private shards: { mesh: Mesh; velocity: Vector3; spin: Vector3; life: number }[] = [];
   /** Same look for a trap and for the creator chest. Only this client can walk over it. */
-  private lootDrops: { mesh: Group; target: boolean; velocityY: number; ready: number }[] = [];
+  private lootDrops: { mesh: Group; target: boolean; velocityY: number; ready: number; diamonds: number }[] = [];
   private heldPickaxe: Group | null = null;
-  /** Rest pose in the hand. The swing adds to the X angle, then returns here. */
+  /** Rest pose in the hand. A swing raises above it, then chops back through it. */
   private pickaxeRestX = 0.45;
+  private pickaxeRestZ = 0.35;
   private swingLeft = 0;
+  private swingStruck = false;
+  private readonly swingDuration = 0.9;
+  private swingBonesBound = false;
+  private readonly swingBones: Partial<Record<string, Object3D>> = {};
+  private readonly swingBase = new Map<Object3D, Quaternion>();
+  private readonly swingApplied = new Map<Object3D, Quaternion>();
+  private readonly swingEuler = new Euler();
+  private readonly swingQuat = new Quaternion();
   private breakerName = "Joueur";
   private breakerUsername = "";
   private dropId = "";
@@ -192,6 +201,10 @@ export class GameScript {
   private chestRoofs: { x: number; y: number; z: number }[] | null = null;
   /** End-of-match points. Ranking uses this number. No earning formula is defined yet. */
   private scorePoints = 0;
+  /** Diamonds in one pack for this Drop. Session loot only, not a wallet credit. */
+  private packDiamonds = 1000;
+  private basketPoll = 0;
+  private announcedLootId = "";
   private podiumSent = false;
   private pickups: Group[] = [];
   /** Ground items grant the drone. Off for the public demo, on for the Montmartre walk. */
@@ -290,6 +303,8 @@ export class GameScript {
       this.breakerName = clean || "Joueur";
       this.breakerUsername = (q.get("user") ?? "").replace(/[<>&]/g, "").trim().slice(0, 40);
       this.dropId = (q.get("drop") ?? "").replace(/[<>&]/g, "").trim().slice(0, 80);
+      const diamonds = Number(q.get("diamonds"));
+      if (Number.isFinite(diamonds) && diamonds > 0) this.packDiamonds = Math.min(1_000_000, Math.round(diamonds));
     }
     const radius = place?.meta.radius_m;
     this.walkLimit = this.lobby ? 22 : typeof radius === "number" && radius > 0 ? radius * 0.95 : 0;
@@ -622,11 +637,42 @@ export class GameScript {
 
   /**
    * A swing always moves the pickaxe in the hand.
-   * It counts, and plays the metal hit, only next to a chest. It does not pay diamonds.
+   * The blow counts, and plays the metal hit, when the head comes down next to a chest.
+   * It does not pay diamonds.
    */
   swingPickaxe() {
     if (!this.pickupMode || !this.controlsActive || !this._player) return;
-    this.swingLeft = 0.28;
+    if (this.swingLeft > 0) return;
+    this.swingLeft = this.swingDuration;
+    this.swingStruck = false;
+  }
+
+  /** Raise overhead, then chop down. t goes from 0 at the start to 1 at the rest pose. */
+  private swingOffset(t: number): { x: number; z: number } {
+    const raiseEnd = 0.4;
+    const strikeEnd = 0.58;
+    const raiseX = -2.6;
+    const raiseZ = 1.05;
+    const strikeX = 1.65;
+    const strikeZ = -0.2;
+    if (t < raiseEnd) {
+      const eased = 1 - (1 - t / raiseEnd) ** 2;
+      return { x: raiseX * eased, z: raiseZ * eased };
+    }
+    if (t < strikeEnd) {
+      const eased = ((t - raiseEnd) / (strikeEnd - raiseEnd)) ** 2;
+      return {
+        x: raiseX + (strikeX - raiseX) * eased,
+        z: raiseZ + (strikeZ - raiseZ) * eased,
+      };
+    }
+    const eased = (t - strikeEnd) / (1 - strikeEnd);
+    const smooth = eased * eased * (3 - 2 * eased);
+    return { x: strikeX * (1 - smooth), z: strikeZ * (1 - smooth) };
+  }
+
+  /** The hit lands as the pickaxe comes down, only next to a chest. */
+  private connectPickaxe() {
     const chest = this.nearestChest();
     if (!chest) {
       if (this.pickaxeNear) {
@@ -665,16 +711,39 @@ export class GameScript {
         life: 1.15,
       });
     }
+    const diamond = new MeshStandardMaterial({
+      color: 0xe8fbff,
+      emissive: 0x7dd3fc,
+      emissiveIntensity: 0.45,
+      metalness: 0.2,
+      roughness: 0.15,
+    });
     const loot = new Group();
-    for (const [x, z] of [[0, 0], [0.18, 0.06], [-0.14, 0.1]] as const) {
-      const gem = new Mesh(new OctahedronGeometry(0.11), material);
-      gem.position.set(x, 0.16, z);
+    const stones: [number, number, number, number][] = [
+      [0, 0.22, 0, 0.16],
+      [0.16, 0.12, 0.04, 0.1],
+      [-0.14, 0.14, 0.08, 0.11],
+      [0.05, 0.28, -0.12, 0.08],
+      [-0.06, 0.1, -0.14, 0.09],
+      [0.18, 0.2, -0.08, 0.07],
+      [-0.16, 0.24, -0.02, 0.07],
+    ];
+    for (const [x, y, z, size] of stones) {
+      const gem = new Mesh(new OctahedronGeometry(size), diamond);
+      gem.position.set(x, y, z);
+      gem.rotation.y = x * 4;
       loot.add(gem);
     }
-    loot.position.set(origin.x, origin.y + 0.45, origin.z);
-    loot.userData.groundY = origin.y - 0.2;
+    loot.position.set(origin.x, origin.y + 0.55, origin.z);
+    loot.userData.groundY = origin.y + 0.05;
     parent.add(loot);
-    this.lootDrops.push({ mesh: loot, target: chest.target, velocityY: 2.4, ready: 0.45 });
+    this.lootDrops.push({
+      mesh: loot,
+      target: chest.target,
+      velocityY: 2.8,
+      ready: 0.45,
+      diamonds: this.packDiamonds,
+    });
   }
 
   /**
@@ -684,7 +753,6 @@ export class GameScript {
   private openPodium() {
     if (this.podiumSent) return;
     this.podiumSent = true;
-    setFoundBanner(`${this.breakerName} coffre introuvé`);
     const username = this.breakerUsername || this.breakerName;
     const entries = [{
       username,
@@ -701,6 +769,60 @@ export class GameScript {
         players: [{ username, displayName: this.breakerName, points: this.scorePoints }],
       }),
     }).catch(() => undefined);
+  }
+
+  /** One short line at the top. The basket keeps the pack. */
+  private announceLoot(name: string, diamonds: number, id: string) {
+    if (!id || this.announcedLootId === id) return;
+    this.announcedLootId = id;
+    const amount = diamonds.toLocaleString("fr-FR");
+    setFoundBanner(`${name} · +${amount}`);
+  }
+
+  /** The pack is session loot. It does not credit a wallet. */
+  private collectDiamondPack(diamonds: number) {
+    const name = this.breakerName || "Joueur";
+    const entry = {
+      id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      name,
+      diamonds,
+    };
+    setBasket([...gameStore.state.basket, entry]);
+    this.announceLoot(name, diamonds, entry.id);
+    if (!this.dropId) return;
+    void fetch(`/api/drop-basket?drop=${encodeURIComponent(this.dropId)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...entry,
+        username: this.breakerUsername || name,
+      }),
+    }).catch(() => undefined);
+  }
+
+  private pollBasket(dt: number) {
+    if (!this.dropId) return;
+    this.basketPoll -= dt;
+    if (this.basketPoll > 0) return;
+    this.basketPoll = 2;
+    const dropId = this.dropId;
+    void fetch(`/api/drop-basket?drop=${encodeURIComponent(dropId)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((rows: { id?: string; name?: string; diamonds?: number }[] | null) => {
+        if (!Array.isArray(rows) || this.dropId !== dropId) return;
+        const basket = rows.flatMap((row) => {
+          const id = String(row.id ?? "");
+          const name = String(row.name ?? "").slice(0, 40);
+          const diamonds = Number(row.diamonds);
+          if (!id || !name || !Number.isFinite(diamonds)) return [];
+          return [{ id, name, diamonds }];
+        });
+        if (basket.length < gameStore.state.basket.length) return;
+        setBasket(basket);
+        const latest = basket[basket.length - 1];
+        if (latest) this.announceLoot(latest.name, latest.diamonds, latest.id);
+      })
+      .catch(() => undefined);
   }
 
   /** Gold chest a few metres east of the spawn. Public demo only. */
@@ -817,15 +939,156 @@ export class GameScript {
       hand = null;
     }
     if (hand) {
+      this.pickaxeRestZ = 0.35;
       group.position.set(0, 0.06, 0.02);
-      group.rotation.set(this.pickaxeRestX, 0.15, 0.35);
+      group.rotation.set(this.pickaxeRestX, 0.15, this.pickaxeRestZ);
       hand.add(group);
     } else {
+      this.pickaxeRestZ = -0.55;
       group.position.set(0.32, 0.85, 0.2);
-      group.rotation.set(this.pickaxeRestX, 0, -0.55);
+      group.rotation.set(this.pickaxeRestX, 0, this.pickaxeRestZ);
       this._player.add(group);
     }
     this.heldPickaxe = group;
+    this.bindSwingBones();
+  }
+
+  /** VRM bones. The mixer writes the walk pose first; these offsets are applied just after. */
+  private bindSwingBones() {
+    if (this.swingBonesBound || !this._player) return;
+    const names = [
+      "hips",
+      "spine",
+      "chest",
+      "rightShoulder",
+      "rightUpperArm",
+      "rightLowerArm",
+      "rightHand",
+      "leftShoulder",
+      "leftUpperArm",
+    ] as const;
+    for (const name of names) {
+      try {
+        const bone = this._player.getBone(name);
+        if (bone) this.swingBones[name] = bone;
+      } catch {
+        return;
+      }
+    }
+    try {
+      this._player.onMixerUpdate(() => this.applyBodySwing());
+    } catch {
+      return;
+    }
+    this.swingBonesBound = true;
+  }
+
+  private sameQuat(a: Quaternion, b: Quaternion) {
+    return Math.abs(Math.abs(a.dot(b)) - 1) < 1e-4;
+  }
+
+  /** Put back the pose written by the walk animation after the last swing frame. */
+  private restoreSwingBones() {
+    for (const [bone, applied] of this.swingApplied) {
+      if (!this.sameQuat(bone.quaternion, applied)) continue;
+      const base = this.swingBase.get(bone);
+      if (base) bone.quaternion.copy(base);
+    }
+    this.swingBase.clear();
+    this.swingApplied.clear();
+  }
+
+  /** The mixer pose for this frame, even if the previous swing offset is still on the bone. */
+  private mixerPose(bone: Object3D): Quaternion {
+    const applied = this.swingApplied.get(bone);
+    if (applied && this.sameQuat(bone.quaternion, applied)) {
+      const base = this.swingBase.get(bone);
+      if (base) return base;
+    }
+    const base = bone.quaternion.clone();
+    this.swingBase.set(bone, base);
+    return base;
+  }
+
+  private applyBodySwing() {
+    if (!this.pickupMode || this.flying || this.swingLeft <= 0) {
+      this.restoreSwingBones();
+      return;
+    }
+    const t = 1 - this.swingLeft / this.swingDuration;
+    const pose = this.bodySwing(t);
+    for (const name of Object.keys(pose)) {
+      const bone = this.swingBones[name];
+      const rot = pose[name];
+      if (!bone || !rot) continue;
+      const base = this.mixerPose(bone);
+      this.swingEuler.set(rot.x ?? 0, rot.y ?? 0, rot.z ?? 0, "YXZ");
+      if (name.startsWith("right")) {
+        bone.quaternion.setFromEuler(this.swingEuler);
+      } else {
+        bone.quaternion.copy(base);
+        this.swingQuat.setFromEuler(this.swingEuler);
+        bone.quaternion.multiply(this.swingQuat);
+      }
+      this.swingApplied.set(bone, bone.quaternion.clone());
+    }
+  }
+
+  /**
+   * The right arm is replaced for the swing: Z lifts it from the T-pose, X brings it forward.
+   * The torso only turns and leans. No twist along the arm.
+   */
+  private bodySwing(t: number): Record<string, { x?: number; y?: number; z?: number }> {
+    const ready = {
+      spine: { x: 0, y: 0 },
+      chest: { x: 0, y: 0 },
+      rightShoulder: { x: 0.15, z: 0.35 },
+      rightUpperArm: { x: 0.25, z: 0.7 },
+      rightLowerArm: { z: -0.45 },
+      rightHand: { x: 0.1 },
+    };
+    const raised = {
+      spine: { x: -0.12, y: -0.35 },
+      chest: { x: -0.1, y: -0.28 },
+      rightShoulder: { x: -0.35, z: -1.15 },
+      rightUpperArm: { x: -0.45, z: -0.95 },
+      rightLowerArm: { z: -1.2 },
+      rightHand: { x: -0.4 },
+    };
+    const struck = {
+      spine: { x: 0.28, y: 0.3 },
+      chest: { x: 0.22, y: 0.25 },
+      rightShoulder: { x: 0.85, z: 0.45 },
+      rightUpperArm: { x: 1.15, z: 0.65 },
+      rightLowerArm: { z: -0.2 },
+      rightHand: { x: 0.55 },
+    };
+    const raiseEnd = 0.46;
+    const strikeEnd = 0.64;
+    if (t < raiseEnd) return this.lerpPose(ready, raised, 1 - (1 - t / raiseEnd) ** 2);
+    if (t < strikeEnd) {
+      return this.lerpPose(raised, struck, ((t - raiseEnd) / (strikeEnd - raiseEnd)) ** 2);
+    }
+    const recover = (t - strikeEnd) / (1 - strikeEnd);
+    return this.lerpPose(struck, ready, recover * recover * (3 - 2 * recover));
+  }
+
+  private lerpPose(
+    from: Record<string, { x?: number; y?: number; z?: number }>,
+    to: Record<string, { x?: number; y?: number; z?: number }>,
+    u: number,
+  ): Record<string, { x?: number; y?: number; z?: number }> {
+    const pose: Record<string, { x?: number; y?: number; z?: number }> = {};
+    for (const name of Object.keys(from)) {
+      const a = from[name];
+      const b = to[name] ?? {};
+      pose[name] = {
+        x: (a.x ?? 0) + ((b.x ?? 0) - (a.x ?? 0)) * u,
+        y: (a.y ?? 0) + ((b.y ?? 0) - (a.y ?? 0)) * u,
+        z: (a.z ?? 0) + ((b.z ?? 0) - (a.z ?? 0)) * u,
+      };
+    }
+    return pose;
   }
 
   /**
@@ -920,12 +1183,22 @@ export class GameScript {
         chest.mesh.rotation.z = Math.sin(weight * 40) * 0.2 * weight;
       }
       if (this.heldPickaxe) {
-        let arc = 0;
+        let offsetX = 0;
+        let offsetZ = 0;
         if (this.swingLeft > 0) {
           this.swingLeft = Math.max(0, this.swingLeft - dt);
-          arc = Math.sin((1 - this.swingLeft / 0.28) * Math.PI);
+          const t = 1 - this.swingLeft / this.swingDuration;
+          if (!this.swingStruck && t >= 0.58) {
+            this.swingStruck = true;
+            this.connectPickaxe();
+          }
+          const pose = this.swingOffset(t);
+          const toolScale = this.swingBones.rightUpperArm ? 0.2 : 1;
+          offsetX = pose.x * toolScale;
+          offsetZ = pose.z * toolScale;
         }
-        this.heldPickaxe.rotation.x = this.pickaxeRestX + arc * 1.35;
+        this.heldPickaxe.rotation.x = this.pickaxeRestX + offsetX;
+        this.heldPickaxe.rotation.z = this.pickaxeRestZ + offsetZ;
         this.heldPickaxe.visible = !this.flying;
       }
       for (let i = this.shards.length - 1; i >= 0; i -= 1) {
@@ -955,6 +1228,7 @@ export class GameScript {
         if (this._player.position.distanceTo(drop.mesh.position) >= PICKUP_REACH) continue;
         drop.mesh.parent?.remove(drop.mesh);
         this.lootDrops.splice(i, 1);
+        this.collectDiamondPack(drop.diamonds);
         if (drop.target) this.openPodium();
       }
       const bob = performance.now() / 1000;
@@ -974,6 +1248,7 @@ export class GameScript {
         }
       }
     }
+    if (this.pickupMode) this.pollBasket(dt);
     this.postPosition(dt);
     if (this.drone && this._player) {
       const dir = Camera.current?.getWorldDirection(new Vector3());

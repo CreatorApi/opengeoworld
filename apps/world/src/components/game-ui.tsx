@@ -96,6 +96,40 @@ function FlyIndicator() {
   );
 }
 
+function DiamondBasket() {
+  const state = useStore(gameStore);
+  const safe = useParentSafeArea();
+  const [open, setOpen] = useState(false);
+  if (!state.started || !state.pickaxe) return null;
+  const total = state.basket.reduce((sum, pack) => sum + pack.diamonds, 0);
+  return (
+    <div
+      className="pointer-events-auto fixed z-40"
+      style={{ top: Math.max(12, safe.top + 8), right: Math.max(12, safe.right + 12) }}
+    >
+      <button
+        type="button"
+        className="rounded-full border border-white/30 bg-black/70 px-3 py-1.5 text-sm font-semibold text-white"
+        onClick={() => setOpen((value) => !value)}
+      >
+        {`Panier · ${total}`}
+      </button>
+      {open ? (
+        <div className="mt-2 w-56 rounded-2xl bg-black/80 px-3 py-2 text-left text-white">
+          {state.basket.length === 0 ? (
+            <div className="py-1 text-sm text-white/70">Aucun diamant pour l’instant.</div>
+          ) : state.basket.map((pack) => (
+            <div key={pack.id} className="flex items-center justify-between gap-2 py-1 text-sm">
+              <span className="min-w-0 truncate">{pack.name}</span>
+              <span className="tabular-nums text-sky-200">{pack.diamonds}</span>
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function Pickaxe() {
   const state = useStore(gameStore);
   const safe = useParentSafeArea();
@@ -133,7 +167,7 @@ function ChestAndCredits() {
         <div className="mb-1 inline-block rounded-full bg-black/55 px-3 py-1">Salon d’attente</div>
       ) : state.pickupMode ? (
         state.foundBanner ? (
-          <div className="mb-1 inline-block rounded-full bg-black/70 px-4 py-2 text-2xl font-bold leading-tight text-white">
+          <div className="mb-1 mr-28 inline-block max-w-full truncate rounded-full bg-black/60 px-2.5 py-0.5 text-[13px] font-medium leading-5 text-white">
             {state.foundBanner}
           </div>
         ) : null
@@ -227,6 +261,7 @@ export function GameUI() {
       <ZoneTitle />
       <FlyIndicator />
       <ChestAndCredits />
+      <DiamondBasket />
       <Pickaxe />
       <JumpButton />
     </>

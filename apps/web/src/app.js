@@ -790,7 +790,7 @@ function postSafeArea() {
 function openWorld() {
   const query = new URLSearchParams(location.search);
   const onFoot = query.get('walk') === '1';
-  const pickup = query.get('drop') === 'dev_seed_montmartre';
+  const pickup = query.get('drop') === 'dev_seed_montmartre' || query.get('drop') === 'dev_seed_ville';
   const pickPower = query.get('pickPower');
   const chestHits = query.get('chestHits');
   const player = query.get('player');
@@ -798,7 +798,8 @@ function openWorld() {
   const drop = query.get('drop');
   const zone = query.get('zone');
   const creator = query.get('creator');
-  const src = `${WORLD_URL}?t=${Date.now()}${onFoot ? '&autostart=1' : ''}${pickup ? '&pickup=1' : ''}${pickPower && chestHits ? `&pickPower=${encodeURIComponent(pickPower)}&chestHits=${encodeURIComponent(chestHits)}` : ''}${player ? `&player=${encodeURIComponent(player)}` : ''}${user ? `&user=${encodeURIComponent(user)}` : ''}${drop ? `&drop=${encodeURIComponent(drop)}` : ''}${zone ? `&zone=${encodeURIComponent(zone)}` : ''}${creator ? `&creator=${encodeURIComponent(creator)}` : ''}`; // fresh load so the new place is read
+  const diamonds = query.get('diamonds');
+  const src = `${WORLD_URL}?t=${Date.now()}${onFoot ? '&autostart=1' : ''}${pickup ? '&pickup=1' : ''}${pickPower && chestHits ? `&pickPower=${encodeURIComponent(pickPower)}&chestHits=${encodeURIComponent(chestHits)}` : ''}${diamonds ? `&diamonds=${encodeURIComponent(diamonds)}` : ''}${player ? `&player=${encodeURIComponent(player)}` : ''}${user ? `&user=${encodeURIComponent(user)}` : ''}${drop ? `&drop=${encodeURIComponent(drop)}` : ''}${zone ? `&zone=${encodeURIComponent(zone)}` : ''}${creator ? `&creator=${encodeURIComponent(creator)}` : ''}`; // fresh load so the new place is read
   const frame = $('world');
   const overlay = $('worldOverlay');
   overlay.innerHTML = '<div><div class="spinner"></div>Loading the world…</div>';
