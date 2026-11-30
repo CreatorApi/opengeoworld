@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { startDropMusic, stopDropMusic } from "@/lib/drop-music";
+import { unlockGameAudio } from "@/lib/game-audio";
 import { gameStore } from "@/lib/game-store";
 import { startGame, swingPickaxe } from "@/lib/game-script";
 import { useStore } from "@/hooks/use-store";
@@ -112,7 +114,7 @@ function DiamondBasket() {
         className="rounded-full border border-white/30 bg-black/70 px-3 py-1.5 text-sm font-semibold text-white"
         onClick={() => setOpen((value) => !value)}
       >
-        {`Panier · ${total}`}
+        {`Panier · ${total.toLocaleString("fr-FR")} 💎`}
       </button>
       {open ? (
         <div className="mt-2 w-56 rounded-2xl bg-black/80 px-3 py-2 text-left text-white">
@@ -121,7 +123,7 @@ function DiamondBasket() {
           ) : state.basket.map((pack) => (
             <div key={pack.id} className="flex items-center justify-between gap-2 py-1 text-sm">
               <span className="min-w-0 truncate">{pack.name}</span>
-              <span className="tabular-nums text-sky-200">{pack.diamonds}</span>
+              <span className="tabular-nums text-sky-200">{`${pack.diamonds.toLocaleString("fr-FR")} 💎`}</span>
             </div>
           ))}
         </div>
@@ -142,7 +144,7 @@ function Pickaxe() {
       type="button"
       className="pointer-events-auto fixed z-40 rounded-full border border-white/30 bg-black/55 px-3 py-2 text-sm font-semibold text-white"
       style={{ right: Math.max(16, safe.right + 12), bottom: Math.max(120, safe.bottom + 108), touchAction: "none" }}
-      onPointerDown={(event) => { event.preventDefault(); swingPickaxe(); }}
+      onPointerDown={(event) => { event.preventDefault(); unlockGameAudio(); swingPickaxe(); }}
     >
       {label}
     </button>
@@ -253,9 +255,25 @@ function ZoneTitle() {
   );
 }
 
+function DropMusic() {
+  const started = useStore(gameStore).started;
+  useEffect(() => {
+    const unlock = () => unlockGameAudio();
+    window.addEventListener("pointerdown", unlock, true);
+    return () => window.removeEventListener("pointerdown", unlock, true);
+  }, []);
+  useEffect(() => {
+    if (!started) return;
+    startDropMusic();
+    return () => stopDropMusic();
+  }, [started]);
+  return null;
+}
+
 export function GameUI() {
   return (
     <>
+      <DropMusic />
       <StartScreen />
       <PauseIndicator />
       <ZoneTitle />

@@ -18,12 +18,13 @@ import {
   createMoverAnimStateMachine,
 } from "@opengeoworld/engine/controls";
 import type { MoverAnimLocomotionState } from "@opengeoworld/engine/controls";
-import { BoxGeometry, ConeGeometry, CylinderGeometry, Euler, Group, Mesh, MeshStandardMaterial, Object3D, OctahedronGeometry, Quaternion, Vector3 } from "three";
+import { BoxGeometry, ConeGeometry, CylinderGeometry, Euler, Group, Mesh, MeshStandardMaterial, Object3D, OctahedronGeometry, Quaternion, SphereGeometry, Vector3 } from "three";
 import { createDrone, type Drone } from "@/lib/drone";
 import { createWater, type Water } from "@/lib/water";
 import { createGame, BASE_PATH } from "@/lib/utils";
 import { DRONE_START_HEIGHT, loadCurrentPlace } from "@/lib/place";
 import { playChestHit } from "@/lib/chest-hit-sound";
+import { playPickaxeSwing, updateFootsteps } from "@/lib/field-sounds";
 import { selectLobbyTheme } from "@/lib/lobby-themes";
 import { gameStore, setStarted, setPaused, setFlying, setChestFound, setPickupMode, setGroundPower, setPickaxe, setFoundBanner, setBasket, setPodium, setLobby, setZoneIntro } from "@/lib/game-store";
 
@@ -175,9 +176,9 @@ export class GameScript {
   private space: Space | null = null;
   private cleanup: (() => void) | null = null;
   private _player: AvatarComponent | null = null;
-  private chest: Mesh | null = null;
+  private chest: Object3D | null = null;
   /** Identical chests. `target` is the creator lot. It is never shown before the pickup. */
-  private chests: { mesh: Mesh; target: boolean; blows: number; shake: number }[] = [];
+  private chests: { mesh: Object3D; target: boolean; blows: number; shake: number }[] = [];
   private shards: { mesh: Mesh; velocity: Vector3; spin: Vector3; life: number }[] = [];
   /** Same look for a trap and for the creator chest. Only this client can walk over it. */
   private lootDrops: { mesh: Group; target: boolean; velocityY: number; ready: number; diamonds: number }[] = [];
@@ -187,6 +188,7 @@ export class GameScript {
   private pickaxeRestZ = 0.35;
   private swingLeft = 0;
   private swingStruck = false;
+  private swingSounded = false;
   private readonly swingDuration = 0.9;
   private swingBonesBound = false;
   private readonly swingBones: Partial<Record<string, Object3D>> = {};
@@ -260,7 +262,12 @@ export class GameScript {
     const place = this.lobby ? null : await loadCurrentPlace();
     this.chestRoofs = place?.meta.chestRoofs ?? null;
     if (!place && !this.lobby) console.info("[world] no place saved yet: build one in the web app first");
-    const { space, reveal } = await createGame({ baseUrl: BASE_PATH, place, lobby: lobbyTheme });
+    const { space, reveal } = await createGame({
+      baseUrl: BASE_PATH,
+      place,
+      lobby: lobbyTheme,
+      avatar: params?.get("avatar"),
+    });
     if (this.lobby) setLobby(true);
     this.space = space;
 
@@ -645,6 +652,7 @@ export class GameScript {
     if (this.swingLeft > 0) return;
     this.swingLeft = this.swingDuration;
     this.swingStruck = false;
+    this.swingSounded = false;
   }
 
   /** Raise overhead, then chop down. t goes from 0 at the start to 1 at the rest pose. */
@@ -776,7 +784,7 @@ export class GameScript {
     if (!id || this.announcedLootId === id) return;
     this.announcedLootId = id;
     const amount = diamonds.toLocaleString("fr-FR");
-    setFoundBanner(`${name} · +${amount}`);
+    setFoundBanner(`${name} · +${amount} 💎`);
   }
 
   /** The pack is session loot. It does not credit a wallet. */
@@ -892,11 +900,36 @@ export class GameScript {
     return chosen;
   }
 
+  /** Wood body, domed lid, two iron bands and a lock. Same size as the old gold box. */
   private chestMesh() {
-    return new Mesh(
-      new BoxGeometry(0.9, 0.55, 0.55),
-      new MeshStandardMaterial({ color: 0xd4a017, metalness: 0.45, roughness: 0.35 }),
-    );
+    const group = new Group();
+    const wood = new MeshStandardMaterial({ color: 0x8b5a2b, roughness: 0.78 });
+    const lidWood = new MeshStandardMaterial({ color: 0x6e431f, roughness: 0.8 });
+    const iron = new MeshStandardMaterial({ color: 0xb7bdc6, metalness: 0.72, roughness: 0.32 });
+    const hole = new MeshStandardMaterial({ color: 0x1c2024, metalness: 0.4, roughness: 0.5 });
+
+    const body = new Mesh(new BoxGeometry(0.9, 0.34, 0.55), wood);
+    body.position.y = -0.105;
+    const lid = new Mesh(new SphereGeometry(0.27, 12, 8, 0, Math.PI * 2, 0, Math.PI / 2), lidWood);
+    lid.scale.set(1.62, 0.78, 0.98);
+    lid.position.y = 0.065;
+    group.add(body, lid);
+
+    for (const x of [-0.22, 0.22]) {
+      const band = new Mesh(new BoxGeometry(0.055, 0.36, 0.58), iron);
+      band.position.set(x, -0.1, 0);
+      const lidBand = new Mesh(new BoxGeometry(0.05, 0.14, 0.46), iron);
+      lidBand.position.set(x, 0.15, 0);
+      group.add(band, lidBand);
+    }
+
+    const plate = new Mesh(new BoxGeometry(0.14, 0.16, 0.04), iron);
+    plate.position.set(0, -0.06, 0.29);
+    const keyhole = new Mesh(new CylinderGeometry(0.018, 0.018, 0.05, 8), hole);
+    keyhole.rotation.x = Math.PI / 2;
+    keyhole.position.set(0, -0.05, 0.31);
+    group.add(plate, keyhole);
+    return group;
   }
 
   /** A wooden handle, a metal collar, and two points. Built in metres, grip at the origin. */
@@ -940,7 +973,8 @@ export class GameScript {
     }
     if (hand) {
       this.pickaxeRestZ = 0.35;
-      group.position.set(0, 0.06, 0.02);
+      // The hand bone is the wrist. The palm and the fingers are along local -X.
+      group.position.set(-0.08, 0, 0.01);
       group.rotation.set(this.pickaxeRestX, 0.15, this.pickaxeRestZ);
       hand.add(group);
     } else {
@@ -1023,9 +1057,13 @@ export class GameScript {
       if (!bone || !rot) continue;
       const base = this.mixerPose(bone);
       this.swingEuler.set(rot.x ?? 0, rot.y ?? 0, rot.z ?? 0, "YXZ");
+      const settle = Math.min(1, t / 0.16, (1 - t) / 0.18);
       if (name.startsWith("right")) {
-        bone.quaternion.setFromEuler(this.swingEuler);
+        this.swingQuat.setFromEuler(this.swingEuler);
+        bone.quaternion.copy(base).slerp(this.swingQuat, settle);
       } else {
+        const weight = Math.min(1, t / 0.16, (1 - t) / 0.18);
+        this.swingEuler.set((rot.x ?? 0) * weight, (rot.y ?? 0) * weight, (rot.z ?? 0) * weight, "YXZ");
         bone.quaternion.copy(base);
         this.swingQuat.setFromEuler(this.swingEuler);
         bone.quaternion.multiply(this.swingQuat);
@@ -1053,7 +1091,7 @@ export class GameScript {
       rightShoulder: { x: -0.35, z: -1.15 },
       rightUpperArm: { x: -0.45, z: -0.95 },
       rightLowerArm: { z: -1.2 },
-      rightHand: { x: -0.4 },
+      rightHand: { x: -0.75 },
     };
     const struck = {
       spine: { x: 0.28, y: 0.3 },
@@ -1061,7 +1099,7 @@ export class GameScript {
       rightShoulder: { x: 0.85, z: 0.45 },
       rightUpperArm: { x: 1.15, z: 0.65 },
       rightLowerArm: { z: -0.2 },
-      rightHand: { x: 0.55 },
+      rightHand: { x: 0.9 },
     };
     const raiseEnd = 0.46;
     const strikeEnd = 0.64;
@@ -1155,6 +1193,10 @@ export class GameScript {
   }
 
   onUpdate = (dt: number) => {
+    if (this.controlsActive && this.mover) {
+      const v = this.mover.velocity;
+      updateFootsteps(dt, this.mover.isMoving, this.mover.grounded, this.flying, Math.hypot(v.x, v.z));
+    }
     if (!this.pickupMode && this.chest && this._player && !gameStore.state.chestFound) {
       if (this._player.position.distanceTo(this.chest.position) < 1.8) {
         this.chest.parent?.remove(this.chest);
@@ -1188,12 +1230,17 @@ export class GameScript {
         if (this.swingLeft > 0) {
           this.swingLeft = Math.max(0, this.swingLeft - dt);
           const t = 1 - this.swingLeft / this.swingDuration;
-          if (!this.swingStruck && t >= 0.58) {
+          if (!this.swingSounded && t >= 0.56) {
+            this.swingSounded = true;
+            playPickaxeSwing();
+          }
+          if (!this.swingStruck && t >= 0.64) {
             this.swingStruck = true;
             this.connectPickaxe();
           }
           const pose = this.swingOffset(t);
-          const toolScale = this.swingBones.rightUpperArm ? 0.2 : 1;
+          // With the arm bound, the wrist carries the chop. The grip stays still in the palm.
+          const toolScale = this.swingBones.rightUpperArm ? 0 : 1;
           offsetX = pose.x * toolScale;
           offsetZ = pose.z * toolScale;
         }

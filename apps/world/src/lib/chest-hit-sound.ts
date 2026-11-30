@@ -4,15 +4,10 @@
  * The last blow, the one that opens it, is longer and stronger.
  */
 
-let audioContext: AudioContext | null = null;
+import { gameAudio } from "@/lib/game-audio";
 
 function context(): AudioContext | null {
-  if (typeof window === "undefined") return null;
-  const Audio = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!Audio) return null;
-  if (!audioContext) audioContext = new Audio();
-  if (audioContext.state === "suspended") void audioContext.resume();
-  return audioContext;
+  return gameAudio();
 }
 
 function tone(audio: AudioContext, master: GainNode, start: number, frequency: number, gain: number, decay: number) {
@@ -40,7 +35,7 @@ export function playChestHit(hit: number, needed: number) {
   const start = audio.currentTime;
 
   const master = audio.createGain();
-  master.gain.setValueAtTime(finalHit ? 0.72 : 0.22 + wear * 0.28, start);
+  master.gain.setValueAtTime(finalHit ? 0.48 : 0.16 + wear * 0.16, start);
   master.connect(audio.destination);
 
   const duration = finalHit ? 0.46 : 0.09 + wear * 0.07;

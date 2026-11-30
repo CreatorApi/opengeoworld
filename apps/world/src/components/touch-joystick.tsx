@@ -2,6 +2,7 @@
 
 import { sharedControlState } from "@opengeoworld/engine/input";
 import { useEffect, useRef, useState } from "react";
+import { unlockGameAudio } from "@/lib/game-audio";
 
 type JoystickPosition = {
   x: number;
@@ -215,6 +216,7 @@ export function TouchJoystick() {
           touchAction: "none",
         }}
         onPointerDown={(event) => {
+          unlockGameAudio();
           pointerIdRef.current = event.pointerId;
           event.currentTarget.setPointerCapture(event.pointerId);
           updateJoystick(event.clientX, event.clientY);
