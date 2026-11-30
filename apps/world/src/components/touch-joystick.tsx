@@ -82,6 +82,29 @@ function applyCardinalAssist(x: number, y: number): JoystickPosition {
   return { x, y };
 }
 
+type SafeInsets = { top: number; right: number; bottom: number; left: number };
+
+/** Insets measured by the parent page. An iframe often reports a zero safe area. */
+export function useParentSafeArea(): SafeInsets {
+  const [safe, setSafe] = useState<SafeInsets>({ top: 0, right: 0, bottom: 0, left: 0 });
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== window.parent || event.data?.type !== "world:safe") return;
+      setSafe({
+        top: Number(event.data.top) || 0,
+        right: Number(event.data.right) || 0,
+        bottom: Number(event.data.bottom) || 0,
+        left: Number(event.data.left) || 0,
+      });
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+
+  return safe;
+}
+
 function isTouchScreen(): boolean {
   if (typeof window === "undefined") {
     return false;
@@ -103,6 +126,7 @@ export function TouchJoystick() {
     x: 0,
     y: 0,
   });
+  const safe = useParentSafeArea();
 
   useEffect(() => {
     if (typeof window === "undefined") {
@@ -181,12 +205,13 @@ export function TouchJoystick() {
     <div className="pointer-events-none fixed inset-0 z-40">
       <div
         ref={joystickRef}
-        className="pointer-events-auto fixed rounded-full border border-white/20 bg-black/20 shadow-[0_18px_50px_rgba(0,0,0,0.28)] backdrop-blur-md"
+        className="pointer-events-auto fixed rounded-full border border-white/25 shadow-[0_18px_50px_rgba(0,0,0,0.28)] backdrop-blur-md"
         style={{
-          width: metrics.stickSize,
-          height: metrics.stickSize,
-          left: metrics.edgeOffset,
-          bottom: metrics.edgeOffset,
+          width: 104,
+          height: 104,
+          left: Math.max(28, safe.left + 20),
+          bottom: Math.max(28, safe.bottom + 16),
+          backgroundColor: "rgba(0, 0, 0, 0.45)",
           touchAction: "none",
         }}
         onPointerDown={(event) => {
@@ -226,10 +251,11 @@ export function TouchJoystick() {
           style={{ inset: metrics.innerInset }}
         />
         <div
-          className="absolute left-1/2 top-1/2 rounded-full border border-white/30 bg-white/20 shadow-[0_10px_30px_rgba(0,0,0,0.35)] backdrop-blur-sm"
+          className="absolute left-1/2 top-1/2 rounded-full border border-white/40 shadow-[0_10px_30px_rgba(0,0,0,0.35)]"
           style={{
             width: metrics.thumbSize,
             height: metrics.thumbSize,
+            backgroundColor: "rgba(255, 255, 255, 0.85)",
             transform: `translate(calc(-50% + ${thumbPosition.x}px), calc(-50% + ${thumbPosition.y}px))`,
           }}
         />

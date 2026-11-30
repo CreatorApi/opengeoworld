@@ -16,6 +16,7 @@
 //   WORLD_AUTOSTART  set to 0 to start the world dev server yourself (pnpm world)
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import { spawn, execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
@@ -103,6 +104,55 @@ function proxyWorldUpgrade(req, socket, head) {
 // ---------- static (only the web app's own files) ----------
 
 const json = (res, code, obj) => res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(obj));
+
+// Drop companions for the walk minimap. Memory only: gone when this server stops.
+const dropPlayers = new Map();
+// One podium per drop. Rank is computed here from the points, highest first.
+const dropPodiums = new Map();
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function sanitizePlayers(text) {
+  let raw;
+  try { raw = JSON.parse(text); } catch { return []; }
+  const list = Array.isArray(raw) ? raw : raw?.players;
+  if (!Array.isArray(list)) return [];
+  return list.slice(0, 24).flatMap((player) => {
+    const username = String(player?.username ?? '').slice(0, 40);
+    const lat = Number(player?.lat);
+    const lng = Number(player?.lng);
+    if (!username || !Number.isFinite(lat) || !Number.isFinite(lng)) return [];
+    return [{ username, lat, lng }];
+  });
+}
+
+function sanitizePodium(text) {
+  let raw;
+  try { raw = JSON.parse(text); } catch { return []; }
+  const list = Array.isArray(raw) ? raw : raw?.players;
+  if (!Array.isArray(list)) return [];
+  return list.slice(0, 24).flatMap((player) => {
+    const username = String(player?.username ?? '').replace(/[<>&]/g, '').trim().slice(0, 40);
+    const displayName = String(player?.displayName ?? username).replace(/[<>&]/g, '').trim().slice(0, 40);
+    const points = Number(player?.points);
+    if (!username || !displayName || !Number.isFinite(points)) return [];
+    return [{ username, displayName, points: Math.max(0, Math.min(1_000_000, Math.round(points))) }];
+  });
+}
+
+function rankPodium(players) {
+  return players
+    .slice()
+    .sort((a, b) => b.points - a.points || a.username.localeCompare(b.username))
+    .map((player, index) => ({ ...player, place: index + 1 }));
+}
 const types = {
   '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.jpg': 'image/jpeg', '.png': 'image/png', '.svg': 'image/svg+xml',
   '.json': 'application/json', '.woff': 'font/woff', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8',
@@ -113,6 +163,31 @@ const server = http.createServer(async (req, res) => {
   if (req.url === '/world' ) { res.writeHead(301, { Location: '/world/' }).end(); return; }
   if (req.url.startsWith('/world/')) return proxyWorld(req, res);
   if (req.method === 'GET' && req.url.startsWith('/api/world-status')) return json(res, 200, { state: await worldState() });
+  const requestUrl = new URL(req.url, 'http://x');
+  if (requestUrl.pathname === '/api/drop-players') {
+    const drop = (requestUrl.searchParams.get('drop') || '').slice(0, 80);
+    if (req.method === 'GET') return json(res, 200, dropPlayers.get(drop) ?? []);
+    if (req.method === 'POST') {
+      dropPlayers.set(drop, sanitizePlayers(await readBody(req)));
+      return json(res, 200, { ok: true });
+    }
+    res.writeHead(405).end();
+    return;
+  }
+  if (requestUrl.pathname === '/api/drop-podium') {
+    const drop = (requestUrl.searchParams.get('drop') || '').slice(0, 80);
+    if (!drop) return json(res, 400, { error: 'drop' });
+    if (req.method === 'GET') return json(res, 200, dropPodiums.get(drop) ?? null);
+    if (req.method === 'POST') {
+      const entries = rankPodium(sanitizePodium(await readBody(req)));
+      if (entries.length === 0) return json(res, 400, { error: 'players' });
+      const podium = { dropId: drop, finishedAt: new Date().toISOString(), entries };
+      dropPodiums.set(drop, podium);
+      return json(res, 200, podium);
+    }
+    res.writeHead(405).end();
+    return;
+  }
 
   const urlPath = decodeURIComponent(new URL(req.url, 'http://x').pathname);
   const rel = normalize(urlPath === '/' ? '/index.html' : urlPath).replace(/^([/\\])+/, '');
@@ -131,14 +206,25 @@ const onUpgrade = (req, socket, head) => {
   else socket.destroy();
 };
 server.on('upgrade', onUpgrade);
-// "localhost" can mean IPv6 (::1) to the browser, notably for websockets (live reload): listen on
-// both loopback addresses (still local only, nothing exposed to the network).
+// Phones on the same Wi-Fi reach this Mac. IPv6 is optional and does not take the IPv4 port.
+function lanUrls() {
+  const urls = [];
+  for (const entries of Object.values(os.networkInterfaces())) {
+    for (const entry of entries ?? []) {
+      const v4 = entry.family === 'IPv4' || entry.family === 4;
+      if (!v4 || entry.internal) continue;
+      urls.push(`http://${entry.address}:${port}`);
+    }
+  }
+  return urls;
+}
 const server6 = http.createServer((req, res) => server.emit('request', req, res));
 server6.on('upgrade', onUpgrade);
 server6.on('error', () => {}); // no IPv6 on this machine: fine
-server6.listen(port, '::1');
-server.listen(port, '127.0.0.1', async () => {
+server6.listen({ port, host: '::', ipv6Only: true });
+server.listen(port, '0.0.0.0', async () => {
   console.log(`opengeoworld (dev) on http://localhost:${port}`);
+  for (const url of lanUrls()) console.log(`opengeoworld (dev) on ${url}`);
   const state = await worldState();
   console.log(`[world] ${world.origin}: ${state}`);
   if (state === 'stopped' && process.env.WORLD_AUTOSTART !== '0') startWorld().catch((e) => console.error('[world] start failed:', e.message));

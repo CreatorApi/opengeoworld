@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { useStore } from "@/hooks/use-store";
 import { gameStore } from "@/lib/game-store";
 import { toggleFlying } from "@/lib/game-script";
+import { useParentSafeArea } from "./touch-joystick";
 
 export function isTouchScreen(): boolean {
   if (typeof window === "undefined") {
@@ -54,7 +55,8 @@ function HoldButton({ name, className, children }: { name: string; className: st
  */
 export function JumpButton() {
   const [enabled, setEnabled] = useState(false);
-  const { flying } = useStore(gameStore);
+  const { flying, pickupMode, powerSeconds, powerKind, lobby } = useStore(gameStore);
+  const safe = useParentSafeArea();
 
   useEffect(() => {
     if (typeof window === "undefined") {
@@ -83,16 +85,21 @@ export function JumpButton() {
 
   return (
     <div className="pointer-events-none fixed inset-0 z-40">
-      <div className="fixed bottom-4 right-4 flex flex-col items-center gap-3">
-        {/* a switch, not a held input: a quick tap must count */}
-        <button
-          type="button"
-          className={`${BUTTON} h-11 w-16 text-[10px] tracking-[0.14em]`}
-          style={{ touchAction: "none" }}
-          onPointerDown={(event) => { event.preventDefault(); toggleFlying(); }}
-        >
-          {flying ? "Land" : "Fly"}
-        </button>
+      <div
+        className="fixed flex flex-col items-center gap-3"
+        style={{ right: Math.max(28, safe.right + 20), bottom: Math.max(28, safe.bottom + 16) }}
+      >
+        {/* Montmartre: Fly exists only during the 10 s of a drone pickup. */}
+        {!lobby && (!pickupMode || (powerKind === "fly" && powerSeconds > 0)) && (
+          <button
+            type="button"
+            className={`${BUTTON} h-11 w-16 text-[10px] tracking-[0.14em]`}
+            style={{ touchAction: "none" }}
+            onPointerDown={(event) => { event.preventDefault(); toggleFlying(); }}
+          >
+            {flying ? "Land" : "Fly"}
+          </button>
+        )}
         {flying && (
           <HoldButton name="down" className="h-14 w-14 text-[11px] tracking-[0.18em]">
             ▼

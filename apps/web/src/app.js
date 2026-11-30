@@ -4,6 +4,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { makeProjection, fetchBuildings, fetchBuildingsIGN, fetchElevation, fetchElevationIGN, fetchElevationUSGS, fetchElevationGSI, inUS, inJapan, fetchImagery, fetchNatureIGN, fetchRoadsIGN, fetchTreesOSM } from './data.js';
 import { buildModel, terrainHalfSize, alternates } from './mesh.js';
+import { jumpReachableRoofs } from './chest-roofs.js';
 import { loadFacadeLibrary } from './facades.js';
 import { saveCurrentPlace } from './place-store.js';
 import { fetchOSMVectorTiles, VECTOR_TILES_ATTRIBUTION } from './vectortiles.js';
@@ -19,6 +20,9 @@ import { inFrance } from './geo.js';
 const WORLD_URL = new URL('world/', location.href).href;
 
 const $ = (id) => document.getElementById(id);
+
+// A Trosor Drop opens this page to walk, not to pick a place on the map.
+const playMode = new URLSearchParams(location.search).get('play') === '1';
 
 
 const state = {
@@ -41,6 +45,7 @@ const modelIsCurrent = () => !!state.model && state.builtFor === placeKey();
 // Back to the map = start over: drop the downloaded data, the model and the running world (the world
 // app keeps rendering in its hidden frame otherwise, and the map gets slow).
 function startOver() {
+  if (playMode) return;
   state.gen++; // a build still running for the old session is discarded when it ends
   cache.key = null; cache.data.clear();
   treesFailed.key = null;
@@ -61,6 +66,7 @@ function startOver() {
 }
 
 function goStep(n) {
+  if (playMode && n === 1) return;
   if (n === 1 && state.step !== 1) startOver();
   state.step = n;
   state.maxStep = Math.max(state.maxStep, n);
@@ -96,6 +102,7 @@ document.querySelectorAll('.stepper li').forEach((li) => li.querySelector('butto
 }));
 
 function showTab(name) {
+  if (playMode && name !== 'walk') return;
   document.querySelectorAll('.tabs [data-tab]').forEach((b) => b.classList.toggle('on', b.dataset.tab === name));
   $('map').classList.toggle('on', name === 'map');
   $('view').classList.toggle('on', name === 'view');
@@ -425,6 +432,8 @@ async function build() {
     radius_m: R,
     spawn,
     water,
+    chest_roofs: jumpReachableRoofs(res.exportData.buildings),
+    road_lines: roadLinesForMap(roads, proj),
     ground_extent_m: terrainHalfSize(R),
     buildings_source: source,
     attribution: [
@@ -539,6 +548,7 @@ async function walk() {
     spawn: ud.spawn,
     minY,
     water: $('nature').checked ? ud.water : [], // the world draws its animated water from these
+    chestRoofs: ud.chest_roofs || [],
 
     start: startMode(),
     attribution: ud.attribution,
@@ -554,13 +564,14 @@ function setWorld(world) {
   state.world = world;
   localStorage.setItem('opengeoworld.world', JSON.stringify(world));
   if (minimap.map) placeWorldOnMinimap();
+  if (playMode) drawZoneMap();
 }
 try { state.world = JSON.parse(localStorage.getItem('opengeoworld.world')); } catch { state.world = null; }
 
 const minimap = { map: null, marker: null, arrow: null, proj: null, ready: false };
 
 function ensureMinimap() {
-  if (minimap.map || !state.world) return;
+  if (playMode || minimap.map || !state.world) return;
   $('minimap').hidden = false;
   minimap.map = new maplibregl.Map({
     container: 'minimapMap',
@@ -595,7 +606,137 @@ function placeWorldOnMinimap() {
   if (minimap.ready) minimap.map.getSource('area').setData(circle(origin.lat, origin.lon, r));
 }
 
+const zoneMap = { others: [], self: null };
+
+/** Streets already fetched for the city, in local metres (east, north), thinned for the small map. */
+function roadLinesForMap(roads, proj) {
+  if (!Array.isArray(roads) || !proj) return [];
+  const lines = [];
+  for (const road of roads) {
+    if (!road || road.tunnel || road.kind === 'rail' || road.kind === 'tram') continue;
+    const line = road.line;
+    if (!Array.isArray(line) || line.length < 2) continue;
+    const minor = road.kind === 'path' || road.kind === 'footway' || road.kind === 'pedestrian';
+    const pts = [];
+    let prev = null;
+    for (let i = 0; i < line.length; i++) {
+      const [east, north] = proj.toLocal(line[i][0], line[i][1]);
+      const last = i === line.length - 1;
+      if (!last && prev && Math.hypot(east - prev[0], north - prev[1]) < 14) continue;
+      pts.push([Math.round(east * 10) / 10, Math.round(north * 10) / 10]);
+      prev = [east, north];
+    }
+    if (pts.length >= 2) lines.push({ minor, pts });
+  }
+  return lines;
+}
+
+function playerDotColor(username) {
+  const palette = ['#38BDF8', '#F472B6', '#34D399', '#FB923C', '#A78BFA', '#FACC15'];
+  let hash = 0;
+  for (let i = 0; i < username.length; i += 1) hash = (hash * 31 + username.charCodeAt(i)) >>> 0;
+  return palette[hash % palette.length];
+}
+
+function ensureZoneMap() {
+  if (!playMode || $('zoneMap')) return;
+  const canvas = document.createElement('canvas');
+  canvas.id = 'zoneMap';
+  canvas.width = 280;
+  canvas.height = 280;
+  document.body.appendChild(canvas);
+}
+
+function zoneRadius() {
+  if (state.world?.radius) return state.world.radius;
+  const fromQuery = Number(new URLSearchParams(location.search).get('radius'));
+  return Number.isFinite(fromQuery) && fromQuery > 0 ? fromQuery : 100;
+}
+
+function drawDot(ctx, x, y, radius, color) {
+  ctx.beginPath();
+  ctx.arc(x, y, radius, 0, Math.PI * 2);
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = '#fff';
+  ctx.stroke();
+}
+
+function drawZoneMap() {
+  ensureZoneMap();
+  const canvas = $('zoneMap');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const size = canvas.width;
+  const radius = zoneRadius();
+  ctx.clearRect(0, 0, size, size);
+  ctx.fillStyle = 'rgba(7, 14, 31, 0.82)';
+  ctx.beginPath();
+  ctx.roundRect(0, 0, size, size, 28);
+  ctx.fill();
+  const center = size / 2;
+  const scale = (center - 22) / radius;
+  ctx.beginPath();
+  ctx.arc(center, center, radius * scale, 0, Math.PI * 2);
+  ctx.strokeStyle = 'rgba(90, 210, 255, 0.95)';
+  ctx.lineWidth = 4;
+  ctx.stroke();
+  const roads = state.model?.userData?.road_lines;
+  if (Array.isArray(roads) && roads.length) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(center, center, radius * scale - 2, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    for (const road of roads) {
+      ctx.beginPath();
+      ctx.strokeStyle = road.minor ? 'rgba(186, 198, 214, 0.55)' : 'rgba(236, 242, 248, 0.92)';
+      ctx.lineWidth = road.minor ? 2 : 3.5;
+      road.pts.forEach(([east, north], index) => {
+        const x = center + east * scale;
+        const y = center - north * scale;
+        if (index === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  const origin = state.world?.origin;
+  if (origin) {
+    const proj = makeProjection(origin.lat, origin.lon);
+    for (const player of zoneMap.others) {
+      const [east, north] = proj.toLocal(player.lat, player.lng);
+      drawDot(ctx, center + east * scale, center - north * scale, 10, playerDotColor(player.username));
+    }
+  }
+  if (zoneMap.self) drawDot(ctx, center + zoneMap.self.x * scale, center + zoneMap.self.z * scale, 12, '#F08A24');
+}
+
+async function pollDropPlayers() {
+  if (!playMode) return;
+  const drop = new URLSearchParams(location.search).get('drop');
+  if (drop) {
+    try {
+      const res = await fetch(`api/drop-players?drop=${encodeURIComponent(drop)}`, { cache: 'no-store' });
+      if (res.ok) {
+        const list = await res.json();
+        if (Array.isArray(list)) zoneMap.others = list;
+      }
+    } catch { /* the circle and the local dot stay visible */ }
+  }
+  drawZoneMap();
+  setTimeout(pollDropPlayers, 500);
+}
+
 function onPlayer({ x, z, y, heading, flying }) {
+  if (playMode) {
+    zoneMap.self = { x, z };
+    drawZoneMap();
+    return;
+  }
   if (!state.world) return;
   ensureMinimap();
   if (!minimap.proj) minimap.proj = makeProjection(state.world.origin.lat, state.world.origin.lon);
@@ -626,13 +767,43 @@ $('minimapToggle').addEventListener('click', () => {
   if (!c) minimap.map?.resize();
 });
 
+function safeInsets() {
+  const el = document.createElement('div');
+  el.style.cssText = 'position:absolute;visibility:hidden;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)';
+  document.body.appendChild(el);
+  const s = getComputedStyle(el);
+  const insets = {
+    top: parseFloat(s.paddingTop) || 0,
+    right: parseFloat(s.paddingRight) || 0,
+    bottom: parseFloat(s.paddingBottom) || 0,
+    left: parseFloat(s.paddingLeft) || 0,
+  };
+  el.remove();
+  return insets;
+}
+
+function postSafeArea() {
+  if (!playMode) return;
+  $('world').contentWindow?.postMessage({ type: 'world:safe', ...safeInsets() }, location.origin);
+}
+
 function openWorld() {
-  const src = `${WORLD_URL}?t=${Date.now()}`; // fresh load so the new place is read
+  const query = new URLSearchParams(location.search);
+  const onFoot = query.get('walk') === '1';
+  const pickup = query.get('drop') === 'dev_seed_montmartre';
+  const pickPower = query.get('pickPower');
+  const chestHits = query.get('chestHits');
+  const player = query.get('player');
+  const user = query.get('user');
+  const drop = query.get('drop');
+  const zone = query.get('zone');
+  const creator = query.get('creator');
+  const src = `${WORLD_URL}?t=${Date.now()}${onFoot ? '&autostart=1' : ''}${pickup ? '&pickup=1' : ''}${pickPower && chestHits ? `&pickPower=${encodeURIComponent(pickPower)}&chestHits=${encodeURIComponent(chestHits)}` : ''}${player ? `&player=${encodeURIComponent(player)}` : ''}${user ? `&user=${encodeURIComponent(user)}` : ''}${drop ? `&drop=${encodeURIComponent(drop)}` : ''}${zone ? `&zone=${encodeURIComponent(zone)}` : ''}${creator ? `&creator=${encodeURIComponent(creator)}` : ''}`; // fresh load so the new place is read
   const frame = $('world');
   const overlay = $('worldOverlay');
   overlay.innerHTML = '<div><div class="spinner"></div>Loading the world…</div>';
   overlay.classList.remove('hidden');
-  frame.onload = () => { overlay.classList.add('hidden'); frame.focus(); };
+  frame.onload = () => { overlay.classList.add('hidden'); frame.focus(); postSafeArea(); };
   frame.src = src;
   state.worldOpen = true;
   $('openTab').href = src;
@@ -739,6 +910,57 @@ document.querySelectorAll('dialog.dlg').forEach((d) => {
   });
 });
 
+// A Trosor Drop opens this page with the zone already chosen: ?lat=&lon=&radius=&play=1
+// Same numbers rebuild the same city. play=1 builds it, then starts the walk when the world is up.
+function dropZoneFromQuery() {
+  const q = new URLSearchParams(location.search);
+  const lat = Number(q.get('lat'));
+  const lon = Number(q.get('lon'));
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+  let radiusM = Number(q.get('radius'));
+  if (!Number.isFinite(radiusM)) radiusM = 300;
+  radiusM = Math.min(1000, Math.max(100, Math.round(radiusM / 50) * 50));
+  return { lat, lon, radius: radiusM, play: q.get('play') === '1', walk: q.get('walk') === '1' };
+}
+
+function waitForWorld(ms) {
+  const start = Date.now();
+  return new Promise((resolve) => {
+    const tick = () => {
+      if (state.worldApp.state === 'running' || Date.now() - start >= ms) resolve(state.worldApp.state === 'running');
+      else setTimeout(tick, 400);
+    };
+    tick();
+  });
+}
+
+async function openDropZone() {
+  const zone = dropZoneFromQuery();
+  if (!zone) return;
+  $('radius').value = String(zone.radius);
+  $('radiusLabel').textContent = `${zone.radius} m`;
+  map.jumpTo({ center: [zone.lon, zone.lat], zoom: 16 });
+  pick(zone.lat, zone.lon, 'Drop Trosor');
+  if (!zone.play) return;
+  goStep(2);
+  await run(async () => {
+    $('log').innerHTML = '';
+    $('facts').innerHTML = '';
+    treesFailed.key = null;
+    await build();
+  });
+  if (!modelIsCurrent()) return;
+  if (!(await waitForWorld(20000))) return;
+  if (zone.walk) {
+    const onFoot = document.querySelector('input[name="startMode"][value="walk"]');
+    if (onFoot) onFoot.checked = true;
+  }
+  goStep(3);
+  await run(walk);
+}
+
+if (dropZoneFromQuery()) map.once('load', () => { openDropZone(); });
+
 // ---------- world app status ----------
 
 async function pollWorldApp() {
@@ -771,6 +993,14 @@ async function pollWorldApp() {
   setTimeout(pollWorldApp, state.worldApp.state === 'running' ? 15000 : 3000);
 }
 pollWorldApp();
+if (playMode) {
+  document.body.classList.add('play-session');
+  $('worldOverlay').innerHTML = '<div><div class="spinner"></div>Construction de la zone…</div>';
+  window.addEventListener('resize', postSafeArea);
+  ensureZoneMap();
+  drawZoneMap();
+  pollDropPlayers();
+}
 goStep(1);
 
 function dispose(obj) {

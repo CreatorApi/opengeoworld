@@ -260,3 +260,29 @@ button.primary:hover:not(:disabled), .button.primary:hover { background: var(--a
 
 /* step 3: GLB · GeoJSON · 3D Tiles in one row */
 .downloads > button { white-space: nowrap; padding: 8px 6px; min-width: 0; }
+
+/* A Trosor Drop (play=1): the walk fills the phone. The map, the stepper and the sheet stay out. */
+body.play-session { overflow: hidden; }
+body.play-session header,
+body.play-session #panel,
+body.play-session .tabs,
+body.play-session #map,
+body.play-session #view,
+body.play-session .minimap { display: none !important; }
+body.play-session #app { height: 100dvh; }
+body.play-session main,
+body.play-session .panes { height: 100%; min-height: 0; }
+body.play-session #walkPane { display: block !important; }
+body.play-session #world { width: 100%; height: 100%; }
+#zoneMap { display: none; }
+body.play-session #zoneMap {
+  display: block;
+  position: fixed;
+  z-index: 40;
+  width: 140px;
+  height: 140px;
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, calc(env(safe-area-inset-right) + 8px));
+  border-radius: 16px;
+  pointer-events: none;
+}

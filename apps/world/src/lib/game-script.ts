@@ -18,12 +18,14 @@ import {
   createMoverAnimStateMachine,
 } from "@opengeoworld/engine/controls";
 import type { MoverAnimLocomotionState } from "@opengeoworld/engine/controls";
-import { BoxGeometry, Mesh, MeshStandardMaterial, Vector3 } from "three";
+import { BoxGeometry, ConeGeometry, CylinderGeometry, Group, Mesh, MeshStandardMaterial, OctahedronGeometry, Vector3 } from "three";
 import { createDrone, type Drone } from "@/lib/drone";
 import { createWater, type Water } from "@/lib/water";
 import { createGame, BASE_PATH } from "@/lib/utils";
 import { DRONE_START_HEIGHT, loadCurrentPlace } from "@/lib/place";
-import { gameStore, setStarted, setPaused, setFlying, setChestFound } from "@/lib/game-store";
+import { playChestHit } from "@/lib/chest-hit-sound";
+import { selectLobbyTheme } from "@/lib/lobby-themes";
+import { gameStore, setStarted, setPaused, setFlying, setChestFound, setPickupMode, setGroundPower, setPickaxe, setFoundBanner, setPodium, setLobby, setZoneIntro } from "@/lib/game-store";
 
 // --- Input definitions ---
 const GAMEPLAY_INPUTS = {
@@ -127,7 +129,8 @@ function getLandingClip(
 }
 
 // --- Movement tuning ---
-const SPEED = 15;
+/** Walk speed, metres per second, for every play zone. Sprint and the drone are the only boosts. */
+const SPEED = 4;
 const SPRINT_BOOST = 1.5;
 const GRAVITY = -1.81;
 /** Horizontal speed multiplier while flying. */
@@ -143,6 +146,10 @@ const DRONE_CAMERA_DISTANCE = 16;
 const DRONE_START_PHI = 0.95;
 /** How often the player position is posted to an embedding page (minimap), in seconds. */
 const POSITION_POST_INTERVAL = 0.1;
+/** One pickup: drone and sprint share this window. It does not renew itself. */
+const PICKUP_SECONDS = 10;
+const PICKUP_REACH = 1.6;
+const CHEST_REACH = 2.2;
 
 // Module-level reference for external control
 let scriptInstance: GameScript | null = null;
@@ -160,11 +167,42 @@ export function toggleFlying() {
   scriptInstance?.toggleFlying();
 }
 
+export function swingPickaxe() {
+  scriptInstance?.swingPickaxe();
+}
+
 export class GameScript {
   private space: Space | null = null;
   private cleanup: (() => void) | null = null;
   private _player: AvatarComponent | null = null;
   private chest: Mesh | null = null;
+  /** Identical chests. `target` is the creator lot. It is never shown before the pickup. */
+  private chests: { mesh: Mesh; target: boolean; blows: number; shake: number }[] = [];
+  private shards: { mesh: Mesh; velocity: Vector3; spin: Vector3; life: number }[] = [];
+  /** Same look for a trap and for the creator chest. Only this client can walk over it. */
+  private lootDrops: { mesh: Group; target: boolean; velocityY: number; ready: number }[] = [];
+  private heldPickaxe: Group | null = null;
+  /** Rest pose in the hand. The swing adds to the X angle, then returns here. */
+  private pickaxeRestX = 0.45;
+  private swingLeft = 0;
+  private breakerName = "Joueur";
+  private breakerUsername = "";
+  private dropId = "";
+  /** Roofs kept because a jump from a ledge reaches them. Null until the place is rebuilt. */
+  private chestRoofs: { x: number; y: number; z: number }[] | null = null;
+  /** End-of-match points. Ranking uses this number. No earning formula is defined yet. */
+  private scorePoints = 0;
+  private podiumSent = false;
+  private pickups: Group[] = [];
+  /** Ground items grant the drone. Off for the public demo, on for the Montmartre walk. */
+  private pickupMode = false;
+  /** Seconds left on the item just picked up. Shoes and drones do not stack. */
+  private powerLeft = 0;
+  private powerKind: "none" | "sprint" | "fly" = "none";
+  /** Chest toughness, in blows of a pickaxe of power 1. */
+  private chestHits = 4;
+  private pickaxePower = 1;
+  private pickaxeNear = false;
 
   // Control primitives
   private inputs: ReturnType<typeof createInputs<typeof GAMEPLAY_INPUTS>> | null = null;
@@ -179,6 +217,10 @@ export class GameScript {
   private startInDrone = false;
   private overviewDone = false;
   private holdStart: { position: Vector3; steps: number } | null = null;
+  /** Horizontal limit from the place origin (m). 0 means the base scene, with no zone. */
+  private walkLimit = 0;
+  /** Waiting room: on foot only, no city and no chest. */
+  private lobby = false;
 
   /**
    * Initialize the game scene.
@@ -191,9 +233,22 @@ export class GameScript {
 
     // Create space - returns when fully loaded
     // The place built by the web app (IndexedDB, same site); without one, just the base scene.
-    const place = await loadCurrentPlace();
-    if (!place) console.info("[world] no place saved yet: build one in the web app first");
-    const { space, reveal } = await createGame({ baseUrl: BASE_PATH, place });
+    const params = typeof window === "undefined" ? null : new URLSearchParams(window.location.search);
+    this.lobby = params?.get("view") === "lobby";
+    const cleanTitle = (value: string | null, max: number) =>
+      (value ?? "").replace(/[<>&]/g, "").trim().slice(0, max);
+    if (!this.lobby) {
+      setZoneIntro({
+        creator: cleanTitle(params?.get("creator") ?? null, 40),
+        zone: cleanTitle(params?.get("zone") ?? null, 80),
+      });
+    }
+    const lobbyTheme = this.lobby ? selectLobbyTheme(params?.get("theme")) : null;
+    const place = this.lobby ? null : await loadCurrentPlace();
+    this.chestRoofs = place?.meta.chestRoofs ?? null;
+    if (!place && !this.lobby) console.info("[world] no place saved yet: build one in the web app first");
+    const { space, reveal } = await createGame({ baseUrl: BASE_PATH, place, lobby: lobbyTheme });
+    if (this.lobby) setLobby(true);
     this.space = space;
 
     // Components are immediately available after await
@@ -215,6 +270,29 @@ export class GameScript {
     this.water = createWater(place?.meta.water ?? [], `${BASE_PATH}/engine-assets`);
     this.space.add(this.water.object);
     this.startInDrone = !!place && place.meta.start !== "walk";
+    this.pickupMode = typeof window !== "undefined"
+      && new URLSearchParams(window.location.search).get("pickup") === "1";
+    setPickupMode(this.pickupMode);
+    if (this.pickupMode && typeof window !== "undefined") {
+      const q = new URLSearchParams(window.location.search);
+      const hits = Number(q.get("chestHits"));
+      const power = Number(q.get("pickPower"));
+      this.chestHits = Number.isFinite(hits) && hits >= 1 ? Math.round(hits) : 4;
+      this.pickaxePower = Number.isFinite(power) && power >= 1 ? Math.round(power) : 1;
+      setPickaxe({
+        pickaxe: true,
+        pickaxePower: this.pickaxePower,
+        pickaxeBlowsLeft: this.blowsNeeded(),
+        pickaxeNear: false,
+      });
+      const raw = q.get("player") ?? "";
+      const clean = raw.replace(/[<>&]/g, "").trim().slice(0, 40);
+      this.breakerName = clean || "Joueur";
+      this.breakerUsername = (q.get("user") ?? "").replace(/[<>&]/g, "").trim().slice(0, 40);
+      this.dropId = (q.get("drop") ?? "").replace(/[<>&]/g, "").trim().slice(0, 80);
+    }
+    const radius = place?.meta.radius_m;
+    this.walkLimit = this.lobby ? 22 : typeof radius === "number" && radius > 0 ? radius * 0.95 : 0;
 
     // Camera rig
 
@@ -260,7 +338,7 @@ export class GameScript {
         run: ANIMS.run,
         sprint: ANIMS.sprint,
       },
-      locomotionThresholds: { walk: 10, sprint: SPEED * SPRINT_BOOST },
+      locomotionThresholds: { walk: 0.6, sprint: SPEED * SPRINT_BOOST },
       jump: {
         clip: (ctx) => getJumpClip(ctx.jumpTakeoffState),
         toFallWhen: (ctx) => ctx.finished && !ctx.mover.grounded,
@@ -309,7 +387,8 @@ export class GameScript {
 
   private onParentMessage = (e: MessageEvent) => {
     if (e.source !== window.parent || e.data?.type !== "world:fly" || !this.controlsActive) return;
-    this.setFlyingState(typeof e.data.on === "boolean" ? e.data.on : !this.flying);
+    const on = typeof e.data.on === "boolean" ? e.data.on : !this.flying;
+    this.setFlyingState(on);
   };
 
   dispose() {
@@ -358,9 +437,12 @@ export class GameScript {
 
   private setFlyingState(on: boolean) {
     if (this.flying === on) return;
+    if (on && this.lobby) return;
+    if (on && this.pickupMode && !(this.powerLeft > 0 && this.powerKind === "fly")) return;
     this.flying = on;
     setFlying(on);
     this.drone?.setActive(on);
+    if (this.heldPickaxe) this.heldPickaxe.visible = !on;
     // Hide only the model: the camera rig stops aiming at targets whose `visible` is false.
     this._player?.setModelVisible(!on);
     if (this.cameraRig) {
@@ -405,6 +487,8 @@ export class GameScript {
     this.setActive(true);
     setStarted(true);
     this.placeChest();
+    this.placePickups();
+    this.placeHeldPickaxe();
     this.space.start();
     // Drone start: once the camera is live (starting resets its distance), set the overview:
     // camera behind and above the drone, looking down onto the place.
@@ -451,9 +535,20 @@ export class GameScript {
 
     this.inputs.update(dt);
 
+    if (this.powerLeft > 0) {
+      this.powerLeft = Math.max(0, this.powerLeft - dt);
+      const shown = Math.ceil(this.powerLeft);
+      if (shown !== gameStore.state.powerSeconds || (shown === 0 && this.powerKind !== "none")) {
+        if (this.powerLeft === 0) this.powerKind = "none";
+        setGroundPower(shown, this.powerKind);
+      }
+      if (this.powerLeft === 0 && this.flying) this.setFlyingState(false);
+    }
+
     const moveDir = this.inputs.Move.readValue();
     const shift = this.inputs.Sprint.isPressed;
-    const speed = this.flying ? SPEED * FLY_BOOST : shift ? SPEED * SPRINT_BOOST : SPEED;
+    const sprinting = (this.powerKind === "sprint" && this.powerLeft > 0) || shift;
+    const speed = this.flying ? SPEED * FLY_BOOST : sprinting ? SPEED * SPRINT_BOOST : SPEED;
 
     const lookDelta = this.inputs.Look.readValue();
     const zoomDelta = this.inputs.Zoom.readValue();
@@ -473,19 +568,149 @@ export class GameScript {
     }
 
     this.mover.update(dt);
+    this.stayInsideZone();
     // Hovering holds idle; otherwise the usual locomotion/air states.
     if (this.flying && !this.mover.isMoving) this.animStateMachine?.forceState("idle");
     else this.animStateMachine?.update(dt);
   };
 
+  /** Soft stop before the terrain ends. The view stays the walk. */
+  private stayInsideZone() {
+    const limit = this.walkLimit;
+    const player = this._player;
+    const mover = this.mover;
+    if (!limit || !player || !mover) return;
+    const p = player.position;
+    const dist = Math.hypot(p.x, p.z);
+    if (dist <= limit || dist === 0) return;
+    const scale = limit / dist;
+    const next = p.clone();
+    next.x *= scale;
+    next.z *= scale;
+    const body = (player as { rigidBody?: { teleport: (pos: Vector3, rot: unknown) => void } }).rigidBody;
+    if (body) body.teleport(next, player.quaternion);
+    else player.position.copy(next);
+    const v = mover.velocity;
+    const ox = p.x / dist;
+    const oz = p.z / dist;
+    const outward = v.x * ox + v.z * oz;
+    if (outward > 0) {
+      v.x -= outward * ox;
+      v.z -= outward * oz;
+      mover.setVelocity(v);
+    }
+  }
+
   // Called every frame when game is running (via space.use)
-  /** Gold chest a few metres east of the spawn. Trosor trial only. */
+  private blowsNeeded() {
+    return Math.ceil(this.chestHits / this.pickaxePower);
+  }
+
+  private nearestChest() {
+    if (!this._player) return null;
+    let best: (typeof this.chests)[number] | null = null;
+    let bestDistance = CHEST_REACH;
+    for (const chest of this.chests) {
+      const distance = this._player.position.distanceTo(chest.mesh.position);
+      if (distance < bestDistance) {
+        best = chest;
+        bestDistance = distance;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * A swing always moves the pickaxe in the hand.
+   * It counts, and plays the metal hit, only next to a chest. It does not pay diamonds.
+   */
+  swingPickaxe() {
+    if (!this.pickupMode || !this.controlsActive || !this._player) return;
+    this.swingLeft = 0.28;
+    const chest = this.nearestChest();
+    if (!chest) {
+      if (this.pickaxeNear) {
+        this.pickaxeNear = false;
+        setPickaxe({ pickaxe: true, pickaxeNear: false });
+      }
+      return;
+    }
+    chest.blows += 1;
+    chest.shake = 0.16;
+    const needed = this.blowsNeeded();
+    const left = Math.max(0, needed - chest.blows);
+    playChestHit(chest.blows, needed);
+    setPickaxe({ pickaxe: true, pickaxeBlowsLeft: left, pickaxeNear: true });
+    if (left > 0) return;
+    this.smashChest(chest);
+  }
+
+  /** Last blow: the same sound already played. The chest breaks, then identical loot falls. */
+  private smashChest(chest: (typeof this.chests)[number]) {
+    const parent = chest.mesh.parent;
+    const origin = chest.mesh.position.clone();
+    parent?.remove(chest.mesh);
+    this.chests = this.chests.filter((entry) => entry !== chest);
+    if (!parent) return;
+    const material = new MeshStandardMaterial({ color: 0xd4a017, metalness: 0.45, roughness: 0.35 });
+    for (let i = 0; i < 8; i += 1) {
+      const piece = new Mesh(new BoxGeometry(0.28, 0.16, 0.22), material);
+      piece.position.copy(origin);
+      parent.add(piece);
+      const angle = (i / 8) * Math.PI * 2;
+      this.shards.push({
+        mesh: piece,
+        velocity: new Vector3(Math.cos(angle) * 2.6, 2.4 + (i % 3) * 0.35, Math.sin(angle) * 2.6),
+        spin: new Vector3(2 + i * 0.3, 1.2, 1.6),
+        life: 1.15,
+      });
+    }
+    const loot = new Group();
+    for (const [x, z] of [[0, 0], [0.18, 0.06], [-0.14, 0.1]] as const) {
+      const gem = new Mesh(new OctahedronGeometry(0.11), material);
+      gem.position.set(x, 0.16, z);
+      loot.add(gem);
+    }
+    loot.position.set(origin.x, origin.y + 0.45, origin.z);
+    loot.userData.groundY = origin.y - 0.2;
+    parent.add(loot);
+    this.lootDrops.push({ mesh: loot, target: chest.target, velocityY: 2.4, ready: 0.45 });
+  }
+
+  /**
+   * The creator chest is the last one that ends the hunt.
+   * The podium stays up while the session is still open. Points order the places.
+   */
+  private openPodium() {
+    if (this.podiumSent) return;
+    this.podiumSent = true;
+    setFoundBanner(`${this.breakerName} coffre introuvé`);
+    const username = this.breakerUsername || this.breakerName;
+    const entries = [{
+      username,
+      displayName: this.breakerName,
+      points: this.scorePoints,
+    }].sort((a, b) => b.points - a.points || a.username.localeCompare(b.username))
+      .map((player, index) => ({ place: index + 1, name: player.displayName, points: player.points }));
+    setPodium(entries);
+    if (!this.dropId) return;
+    void fetch(`/api/drop-podium?drop=${encodeURIComponent(this.dropId)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        players: [{ username, displayName: this.breakerName, points: this.scorePoints }],
+      }),
+    }).catch(() => undefined);
+  }
+
+  /** Gold chest a few metres east of the spawn. Public demo only. */
   private placeChest() {
+    if (this.pickupMode) {
+      this.placeDropChests();
+      return;
+    }
     if (this.chest || !this._player?.parent) return;
-    const mesh = new Mesh(
-      new BoxGeometry(0.9, 0.55, 0.55),
-      new MeshStandardMaterial({ color: 0xd4a017, metalness: 0.45, roughness: 0.35 }),
-    );
+    const mesh = this.chestMesh();
     mesh.position.copy(this._player.position);
     if (this.flying) mesh.position.y -= DRONE_START_HEIGHT;
     mesh.position.x += 8;
@@ -495,12 +720,258 @@ export class GameScript {
     setChestFound(false);
   }
 
+  /** Three identical chests. One is the creator lot. The choice is not shown. */
+  private placeDropChests() {
+    if (!this._player?.parent || this.chests.length > 0) return;
+    const origin = this._player.position;
+    const spots = this.chestRoofs
+      ? this.pickRoofSpots(this.chestRoofs, origin)
+      : [
+          { x: origin.x + 26, y: origin.y + 0.35, z: origin.z + 22 },
+          { x: origin.x - 32, y: origin.y + 0.35, z: origin.z + 20 },
+          { x: origin.x + 18, y: origin.y + 0.35, z: origin.z - 36 },
+        ];
+    if (spots.length === 0) return;
+    const seed = typeof window === "undefined"
+      ? "montmartre"
+      : new URLSearchParams(window.location.search).get("drop") || "montmartre";
+    let hash = 0;
+    for (let i = 0; i < seed.length; i += 1) hash = (hash * 33 + seed.charCodeAt(i)) >>> 0;
+    const target = hash % spots.length;
+    spots.forEach((spot, index) => {
+      const mesh = this.chestMesh();
+      mesh.position.set(spot.x, spot.y, spot.z);
+      this._player?.parent?.add(mesh);
+      this.chests.push({ mesh, target: index === target, blows: 0, shake: 0 });
+    });
+  }
+
+  /** Up to three roofs, spread apart, already filtered to a single jump from a ledge. */
+  private pickRoofSpots(
+    roofs: { x: number; y: number; z: number }[],
+    origin: { x: number; z: number },
+  ) {
+    const limit = this.walkLimit;
+    const pool = roofs.filter((roof) => {
+      if (!(limit > 0)) return true;
+      return Math.hypot(roof.x - origin.x, roof.z - origin.z) <= limit;
+    });
+    const ranked = [...pool].sort((a, b) => {
+      const da = Math.hypot(a.x - origin.x, a.z - origin.z);
+      const db = Math.hypot(b.x - origin.x, b.z - origin.z);
+      return da - db;
+    });
+    const chosen: { x: number; y: number; z: number }[] = [];
+    for (const roof of ranked) {
+      if (chosen.some((spot) => Math.hypot(spot.x - roof.x, spot.z - roof.z) < 10)) continue;
+      chosen.push({ x: roof.x, y: roof.y + 0.35, z: roof.z });
+      if (chosen.length === 3) break;
+    }
+    return chosen;
+  }
+
+  private chestMesh() {
+    return new Mesh(
+      new BoxGeometry(0.9, 0.55, 0.55),
+      new MeshStandardMaterial({ color: 0xd4a017, metalness: 0.45, roughness: 0.35 }),
+    );
+  }
+
+  /** A wooden handle, a metal collar, and two points. Built in metres, grip at the origin. */
+  private pickaxeModel() {
+    const group = new Group();
+    const wood = new MeshStandardMaterial({ color: 0x8a4b1f, roughness: 0.72 });
+    const wrap = new MeshStandardMaterial({ color: 0x3f2a1d, roughness: 0.88 });
+    const metal = new MeshStandardMaterial({ color: 0xd5dbe3, metalness: 0.75, roughness: 0.28 });
+    const handle = new Mesh(new CylinderGeometry(0.02, 0.026, 0.58, 10), wood);
+    handle.position.y = 0.2;
+    const grip = new Mesh(new CylinderGeometry(0.028, 0.028, 0.11, 10), wrap);
+    grip.position.y = 0.02;
+    const collar = new Mesh(new CylinderGeometry(0.032, 0.028, 0.045, 10), metal);
+    collar.position.y = 0.46;
+    const eye = new Mesh(new CylinderGeometry(0.042, 0.042, 0.06, 10), metal);
+    eye.rotation.z = Math.PI / 2;
+    eye.position.y = 0.5;
+    const point = new Mesh(new ConeGeometry(0.042, 0.24, 8), metal);
+    point.rotation.z = Math.PI / 2;
+    point.position.set(0.15, 0.5, 0);
+    const heel = new Mesh(new ConeGeometry(0.036, 0.14, 8), metal);
+    heel.rotation.z = -Math.PI / 2;
+    heel.position.set(-0.09, 0.5, 0);
+    group.add(handle, grip, collar, eye, point, heel);
+    return group;
+  }
+
+  /**
+   * The pickaxe is in the right hand from the start. The button only swings it.
+   * The hand bone needs CPU animation, which the player avatar already uses.
+   * If that bone is missing, the same model stays on the body so the tool is still visible.
+   */
+  private placeHeldPickaxe() {
+    if (!this.pickupMode || !this._player || this.heldPickaxe) return;
+    const group = this.pickaxeModel();
+    let hand: { add: (child: Group) => void } | null = null;
+    try {
+      hand = this._player.getBone("rightHand");
+    } catch {
+      hand = null;
+    }
+    if (hand) {
+      group.position.set(0, 0.06, 0.02);
+      group.rotation.set(this.pickaxeRestX, 0.15, 0.35);
+      hand.add(group);
+    } else {
+      group.position.set(0.32, 0.85, 0.2);
+      group.rotation.set(this.pickaxeRestX, 0, -0.55);
+      this._player.add(group);
+    }
+    this.heldPickaxe = group;
+  }
+
+  /**
+   * Shoes and drone pickups on the ground. Not the gold chest, and not a reward.
+   * Shoes sit low, to the west and the south. The drone pickups hover, to the north and the east,
+   * clear of the chest (8 m east of the spawn). A second item is ignored while the 10 s are running.
+   */
+  private placePickups() {
+    if (!this.pickupMode || !this._player?.parent) return;
+    const origin = this._player.position;
+    const spots: { kind: "sprint" | "fly"; x: number; z: number }[] = [
+      { kind: "sprint", x: -28, z: 16 },
+      { kind: "sprint", x: 16, z: 34 },
+      { kind: "fly", x: -14, z: -30 },
+      { kind: "fly", x: 34, z: -10 },
+    ];
+    for (const spot of spots) {
+      const mesh = spot.kind === "sprint" ? this.shoePickup() : this.dronePickup();
+      const lift = spot.kind === "sprint" ? 0.05 : 0.85;
+      mesh.position.set(origin.x + spot.x, origin.y + lift, origin.z + spot.z);
+      mesh.userData.kind = spot.kind;
+      mesh.userData.baseY = mesh.position.y;
+      mesh.userData.bob = spot.kind === "sprint" ? 0.04 : 0.18;
+      this._player.parent.add(mesh);
+      this.pickups.push(mesh);
+    }
+  }
+
+  private shoePickup() {
+    const group = new Group();
+    const sole = new MeshStandardMaterial({ color: 0x1e293b, roughness: 0.6 });
+    const upper = new MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.45 });
+    for (const side of [-0.16, 0.16]) {
+      const foot = new Mesh(new BoxGeometry(0.34, 0.08, 0.16), sole);
+      foot.position.set(side, 0.04, 0);
+      const top = new Mesh(new BoxGeometry(0.28, 0.08, 0.12), upper);
+      top.position.set(side, 0.1, -0.01);
+      group.add(foot, top);
+    }
+    return group;
+  }
+
+  private dronePickup() {
+    const group = new Group();
+    const body = new Mesh(
+      new BoxGeometry(0.22, 0.08, 0.22),
+      new MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0c4a6e, roughness: 0.4 }),
+    );
+    group.add(body);
+    const armMat = new MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.35 });
+    for (const [x, z] of [[1, 1], [1, -1], [-1, 1], [-1, -1]] as const) {
+      const rotor = new Mesh(new BoxGeometry(0.14, 0.02, 0.04), armMat);
+      rotor.position.set(x * 0.2, 0.08, z * 0.2);
+      group.add(rotor);
+    }
+    return group;
+  }
+
+  private grantPickup(kind: "sprint" | "fly") {
+    this.powerKind = kind;
+    this.powerLeft = PICKUP_SECONDS;
+    setGroundPower(PICKUP_SECONDS, kind);
+    if (kind === "fly") this.setFlyingState(true);
+  }
+
   onUpdate = (dt: number) => {
-    if (this.chest && this._player && !gameStore.state.chestFound) {
+    if (!this.pickupMode && this.chest && this._player && !gameStore.state.chestFound) {
       if (this._player.position.distanceTo(this.chest.position) < 1.8) {
         this.chest.parent?.remove(this.chest);
         this.chest = null;
         setChestFound(true);
+      }
+    }
+    if (this.pickupMode && this._player) {
+      const nearChest = this.nearestChest();
+      const near = nearChest !== null;
+      if (near !== this.pickaxeNear) {
+        this.pickaxeNear = near;
+        setPickaxe({
+          pickaxe: true,
+          pickaxeNear: near,
+          pickaxeBlowsLeft: nearChest ? Math.max(0, this.blowsNeeded() - nearChest.blows) : this.blowsNeeded(),
+        });
+      }
+      for (const chest of this.chests) {
+        if (chest.shake <= 0) {
+          chest.mesh.rotation.z = 0;
+          continue;
+        }
+        chest.shake = Math.max(0, chest.shake - dt);
+        const weight = chest.shake / 0.16;
+        chest.mesh.rotation.z = Math.sin(weight * 40) * 0.2 * weight;
+      }
+      if (this.heldPickaxe) {
+        let arc = 0;
+        if (this.swingLeft > 0) {
+          this.swingLeft = Math.max(0, this.swingLeft - dt);
+          arc = Math.sin((1 - this.swingLeft / 0.28) * Math.PI);
+        }
+        this.heldPickaxe.rotation.x = this.pickaxeRestX + arc * 1.35;
+        this.heldPickaxe.visible = !this.flying;
+      }
+      for (let i = this.shards.length - 1; i >= 0; i -= 1) {
+        const shard = this.shards[i];
+        shard.life -= dt;
+        shard.velocity.y -= 12 * dt;
+        shard.mesh.position.addScaledVector(shard.velocity, dt);
+        shard.mesh.rotation.x += shard.spin.x * dt;
+        shard.mesh.rotation.y += shard.spin.y * dt;
+        if (shard.life > 0) continue;
+        shard.mesh.parent?.remove(shard.mesh);
+        this.shards.splice(i, 1);
+      }
+      for (let i = this.lootDrops.length - 1; i >= 0; i -= 1) {
+        const drop = this.lootDrops[i];
+        drop.ready -= dt;
+        const ground = drop.mesh.userData.groundY as number;
+        if (drop.mesh.position.y > ground) {
+          drop.velocityY -= 14 * dt;
+          drop.mesh.position.y += drop.velocityY * dt;
+          if (drop.mesh.position.y <= ground) {
+            drop.mesh.position.y = ground;
+            drop.velocityY = 0;
+          }
+        }
+        if (drop.ready > 0) continue;
+        if (this._player.position.distanceTo(drop.mesh.position) >= PICKUP_REACH) continue;
+        drop.mesh.parent?.remove(drop.mesh);
+        this.lootDrops.splice(i, 1);
+        if (drop.target) this.openPodium();
+      }
+      const bob = performance.now() / 1000;
+      for (const item of this.pickups) {
+        const base = item.userData.baseY as number;
+        const lift = (item.userData.bob as number) || 0.08;
+        item.position.y = base + Math.sin(bob * 3 + item.position.x) * lift;
+      }
+      if (this.powerLeft <= 0) {
+        for (let i = this.pickups.length - 1; i >= 0; i -= 1) {
+          const item = this.pickups[i];
+          if (this._player.position.distanceTo(item.position) >= PICKUP_REACH) continue;
+          item.parent?.remove(item);
+          this.pickups.splice(i, 1);
+          this.grantPickup(item.userData.kind === "fly" ? "fly" : "sprint");
+          break;
+        }
       }
     }
     this.postPosition(dt);

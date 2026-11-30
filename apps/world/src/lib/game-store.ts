@@ -5,6 +5,26 @@ interface GameState {
   paused: boolean;
   flying: boolean;
   chestFound: boolean;
+  /** Montmartre walk: the drone is a pickup, not a free button. */
+  pickupMode: boolean;
+  /** Seconds left on the current pickup. 0 means on foot, at normal speed. */
+  powerSeconds: number;
+  /** Which ground item is active. Shoes and the drone pickup do not run together. */
+  powerKind: "none" | "sprint" | "fly";
+  /** Montmartre: the pickaxe is required to break the chest. */
+  pickaxe: boolean;
+  pickaxePower: number;
+  /** Blows still needed with the current power. */
+  pickaxeBlowsLeft: number;
+  pickaxeNear: boolean;
+  /** Large line after the breaker picks up the creator chest. Traps stay silent. */
+  foundBanner: string | null;
+  /** Ranked by points after the creator chest. The session stays open. */
+  podium: { place: number; name: string; points: number }[] | null;
+  /** Waiting room: walk on the chosen decoration, not in the city. */
+  lobby: boolean;
+  /** Creator name, then the neighbourhood, shown once when the walk starts. */
+  zoneIntro: { creator: string; zone: string } | null;
 }
 
 export const gameStore = new Store<GameState>({
@@ -12,6 +32,17 @@ export const gameStore = new Store<GameState>({
   paused: false,
   flying: false,
   chestFound: false,
+  pickupMode: false,
+  powerSeconds: 0,
+  powerKind: "none",
+  pickaxe: false,
+  pickaxePower: 1,
+  pickaxeBlowsLeft: 0,
+  pickaxeNear: false,
+  foundBanner: null,
+  podium: null,
+  lobby: false,
+  zoneIntro: null,
 });
 
 export function setFlying(flying: boolean) {
@@ -28,4 +59,37 @@ export function setPaused(paused: boolean) {
 
 export function setChestFound(chestFound: boolean) {
   gameStore.update({ chestFound });
+}
+
+export function setPickupMode(pickupMode: boolean) {
+  gameStore.update({ pickupMode });
+}
+
+export function setGroundPower(powerSeconds: number, powerKind: "none" | "sprint" | "fly") {
+  gameStore.update({ powerSeconds, powerKind });
+}
+
+export function setLobby(lobby: boolean) {
+  gameStore.update({ lobby });
+}
+
+export function setZoneIntro(zoneIntro: { creator: string; zone: string } | null) {
+  gameStore.update({ zoneIntro });
+}
+
+export function setFoundBanner(foundBanner: string | null) {
+  gameStore.update({ foundBanner });
+}
+
+export function setPodium(podium: { place: number; name: string; points: number }[] | null) {
+  gameStore.update({ podium });
+}
+
+export function setPickaxe(state: {
+  pickaxe: boolean;
+  pickaxePower?: number;
+  pickaxeBlowsLeft?: number;
+  pickaxeNear?: boolean;
+}) {
+  gameStore.update(state);
 }

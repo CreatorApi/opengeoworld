@@ -344,10 +344,13 @@ export function buildModel({ buildings, proj, ground, radius, ortho = null, natu
     facts.heights[b.heightSource || 'mapped']++;
     const roofSource = roof.rise <= 0 ? 'flat' : guessed ? 'guessed' : b.roofRise > 0 && !b.tags?.['roof:shape'] ? 'measured' : 'mapped';
     facts.roofs[roofSource]++;
+    const step = Math.max(1, Math.ceil(outer.length / 16));
+    const ring = outer.filter((_, index) => index % step === 0).map(([e, n]) => [+e.toFixed(2), +(-n).toFixed(2)]);
     exportBuildings.push({
       outer: b.outer, holes: b.holes,
       ground: gMin - minH, // lowest ground under the outline, model metres
       height: +eavesH.toFixed(2), minHeight: minH, roofRise: +Math.max(0, roof.rise).toFixed(2), roofShape: roof.rise > 0 ? (b.roofShape && b.roofShape !== 'auto' ? b.roofShape : 'pitched') : 'flat',
+      ring, x: +c[0].toFixed(2), z: +(-c[1]).toFixed(2),
       heightSource: b.heightSource || 'mapped', roofSource, floors: b.floors || null,
       style, house: !!house, heritage: !!heritage, usage: b.tags?.usage || b.tags?.building || null,
     });

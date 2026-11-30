@@ -1,0 +1,7 @@
+Quaternius Ultimate Platformer Pack
+License: CC0 1.0 Universal
+https://creativecommons.org/publicdomain/zero/1.0/
+Pack page: https://quaternius.itch.io/ultimate-platformer-pack
+
+These files are a subset of that pack, used as one waiting-lobby theme.
+Attribution is not required.

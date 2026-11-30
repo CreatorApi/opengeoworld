@@ -16,6 +16,8 @@ export interface PlaceMeta {
   minY?: number;
   /** Water bodies (model frame x/z + level), drawn as animated water by the world. */
   water?: { level: number; outer: [number, number][]; holes: [number, number][][] }[];
+  /** Roofs a player can reach by jumping from the street or a lower roof. Not by flying. */
+  chestRoofs?: { x: number; y: number; z: number }[];
   /** "drone": start flying above the place (default), "walk": on foot at the spawn point. */
   start?: "drone" | "walk";
   attribution?: string[];
