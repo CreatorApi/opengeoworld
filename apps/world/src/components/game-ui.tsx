@@ -4,7 +4,8 @@ import { useEffect, useState } from "react";
 import { startDropMusic, stopDropMusic } from "@/lib/drop-music";
 import { unlockGameAudio } from "@/lib/game-audio";
 import { gameStore } from "@/lib/game-store";
-import { startGame, swingPickaxe } from "@/lib/game-script";
+import { activateDroneLoot, startGame, swingPickaxe } from "@/lib/game-script";
+import { DRONE_LOOT_USE_SECONDS } from "@/lib/droneLoot";
 import { useStore } from "@/hooks/use-store";
 import { JumpButton, isTouchScreen } from "./jump-button";
 import { useParentSafeArea } from "./touch-joystick";
@@ -57,43 +58,81 @@ function PauseIndicator() {
 function FlyIndicator() {
   const state = useStore(gameStore);
   const [touch, setTouch] = useState(false);
+  /** Tip transport · flash à l’arrivée puis fondu (plus permanent). */
+  const [arrivalTip, setArrivalTip] = useState<"hidden" | "shown" | "fading">("hidden");
   useEffect(() => setTouch(isTouchScreen()), []);
+
+  useEffect(() => {
+    if (!state.started || state.paused || !state.pickupMode) {
+      setArrivalTip("hidden");
+      return;
+    }
+    // Après les cartes Créateur / Quartier · tip transport court puis fondu.
+    const intro = state.zoneIntro;
+    let delay = 400;
+    if (intro?.creator) delay += 1700 + 840;
+    if (intro?.zone) delay += 2600 + 840;
+    const showAt = window.setTimeout(() => setArrivalTip("shown"), delay);
+    const fadeAt = window.setTimeout(() => setArrivalTip("fading"), delay + 2600);
+    const hideAt = window.setTimeout(() => setArrivalTip("hidden"), delay + 3400);
+    return () => {
+      window.clearTimeout(showAt);
+      window.clearTimeout(fadeAt);
+      window.clearTimeout(hideAt);
+    };
+  }, [state.started, state.paused, state.pickupMode, state.zoneIntro]);
 
   const safe = useParentSafeArea();
 
   if (!state.started || state.paused) return null;
 
-  // touch screens: the on-screen buttons' names, under the credits
+  const activePower =
+    state.pickupMode && state.powerKind === "fly" ? (
+      <div className="rounded-full bg-sky-500/85 px-4 py-1.5 text-sm font-semibold text-white shadow whitespace-nowrap">
+        {`Drone · ${state.powerSeconds} s`}
+      </div>
+    ) : state.pickupMode && state.powerKind === "sprint" ? (
+      <div className="rounded-full bg-black/45 px-3 py-1 text-xs text-white/85 whitespace-nowrap">
+        {`Course · ${state.powerSeconds} s`}
+      </div>
+    ) : null;
+
+  const arrivalChip =
+    state.pickupMode && state.powerKind === "none" && arrivalTip !== "hidden" ? (
+      <div
+        className="rounded-full bg-black/45 px-3 py-1 text-xs text-white/85 whitespace-nowrap transition-opacity duration-700 ease-out"
+        style={{ opacity: arrivalTip === "fading" ? 0 : 1 }}
+      >
+        {`À pied · chaussures 10 s · drone butin ${DRONE_LOOT_USE_SECONDS} s au clic`}
+      </div>
+    ) : null;
+
+  const otherChip = !state.pickupMode ? (
+    state.lobby ? (
+      <div className="rounded-full bg-black/45 px-3 py-1 text-xs text-white/85 whitespace-nowrap">
+        {touch ? "Joystick pour marcher" : "ZQSD ou flèches pour marcher"}
+      </div>
+    ) : state.flying ? (
+      <div className="rounded-full bg-sky-500/85 px-4 py-1.5 text-sm font-semibold text-white shadow whitespace-nowrap">
+        {touch ? "DRONE · ▲ ▼ height · Land to walk" : "DRONE · Space up · Shift down · F to land"}
+      </div>
+    ) : (
+      <div className="rounded-full bg-black/45 px-3 py-1 text-xs text-white/85 whitespace-nowrap">
+        {touch ? "Fly for the drone" : "Press F for the drone"}
+      </div>
+    )
+  ) : null;
+
+  const chip = activePower ?? arrivalChip ?? otherChip;
+  if (!chip) return null;
+
+  // Sous ZoneTitle / crédits · ne pas coller au bandeau quartier.
   return (
     <div
       className={`fixed z-40 pointer-events-none select-none ${touch ? "left-3" : "left-1/2 -translate-x-1/2"}`}
-      style={{ top: Math.max(12, safe.top + 8) + 132 }}
+      style={{ top: Math.max(12, safe.top + 8) + 148 }}
     >
-      {state.pickupMode && state.powerKind === "fly" ? (
-        <div className="rounded-full bg-sky-500/85 px-4 py-1.5 text-sm font-semibold text-white shadow whitespace-nowrap">
-          {`Drone · ${state.powerSeconds} s`}
-        </div>
-      ) : state.pickupMode && state.powerKind === "sprint" ? (
-        <div className="rounded-full bg-black/45 px-3 py-1 text-xs text-white/85 whitespace-nowrap">
-          {`Course · ${state.powerSeconds} s`}
-        </div>
-      ) : state.pickupMode ? (
-        <div className="rounded-full bg-black/45 px-3 py-1 text-xs text-white/85 whitespace-nowrap">
-          Chaussures : course 10 s · drone au sol : vol 10 s
-        </div>
-      ) : state.lobby ? (
-        <div className="rounded-full bg-black/45 px-3 py-1 text-xs text-white/85 whitespace-nowrap">
-          {touch ? "Joystick pour marcher" : "ZQSD ou flèches pour marcher"}
-        </div>
-      ) : state.flying ? (
-        <div className="rounded-full bg-sky-500/85 px-4 py-1.5 text-sm font-semibold text-white shadow whitespace-nowrap">
-          {touch ? "DRONE · ▲ ▼ height · Land to walk" : "DRONE · Space up · Shift down · F to land"}
-        </div>
-      ) : (
-        <div className="rounded-full bg-black/45 px-3 py-1 text-xs text-white/85 whitespace-nowrap">
-          {touch ? "Fly for the drone" : "Press F for the drone"}
-        </div>
-      )}
+      {chip}
     </div>
   );
 }
@@ -104,9 +143,11 @@ function DiamondBasket() {
   const [open, setOpen] = useState(false);
   if (!state.started || !state.pickaxe) return null;
   const total = state.basket.reduce((sum, pack) => sum + pack.diamonds, 0);
+  const canActivateDrone =
+    state.droneCharges > 0 && state.powerKind === "none" && state.powerSeconds <= 0;
   return (
     <div
-      className="pointer-events-auto fixed z-40"
+      className="pointer-events-auto fixed z-40 flex flex-col items-end gap-2"
       style={{ top: Math.max(12, safe.top + 8), right: Math.max(12, safe.right + 12) }}
     >
       <button
@@ -116,14 +157,38 @@ function DiamondBasket() {
       >
         {`Panier · ${total.toLocaleString("fr-FR")} 💎`}
       </button>
+      {state.droneCharges > 0 || state.powerKind === "fly" ? (
+        <button
+          type="button"
+          disabled={!canActivateDrone}
+          className={`rounded-full border px-3 py-1.5 text-sm font-semibold ${
+            canActivateDrone
+              ? "border-sky-300/60 bg-sky-600/90 text-white"
+              : "border-white/20 bg-black/50 text-white/60"
+          }`}
+          onClick={() => {
+            if (!canActivateDrone) return;
+            unlockGameAudio();
+            activateDroneLoot();
+          }}
+        >
+          {state.powerKind === "fly"
+            ? `Drone · ${state.powerSeconds} s`
+            : `Drone · ${state.droneCharges} · ${DRONE_LOOT_USE_SECONDS} s`}
+        </button>
+      ) : null}
       {open ? (
-        <div className="mt-2 w-56 rounded-2xl bg-black/80 px-3 py-2 text-left text-white">
+        <div className="mt-0 w-56 rounded-2xl bg-black/80 px-3 py-2 text-left text-white">
           {state.basket.length === 0 ? (
-            <div className="py-1 text-sm text-white/70">Aucun diamant pour l’instant.</div>
+            <div className="py-1 text-sm text-white/70">Aucun butin pour l’instant.</div>
           ) : state.basket.map((pack) => (
             <div key={pack.id} className="flex items-center justify-between gap-2 py-1 text-sm">
               <span className="min-w-0 truncate">{pack.name}</span>
-              <span className="tabular-nums text-sky-200">{`${pack.diamonds.toLocaleString("fr-FR")} 💎`}</span>
+              <span className="tabular-nums text-sky-200">
+                {pack.kind === "drone"
+                  ? "🚁"
+                  : `${pack.diamonds.toLocaleString("fr-FR")} 💎`}
+              </span>
             </div>
           ))}
         </div>

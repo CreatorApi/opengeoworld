@@ -20,13 +20,29 @@ import {
 import type { MoverAnimLocomotionState } from "@opengeoworld/engine/controls";
 import { BoxGeometry, ConeGeometry, CylinderGeometry, Euler, Group, Mesh, MeshStandardMaterial, Object3D, OctahedronGeometry, Quaternion, SphereGeometry, Vector3 } from "three";
 import { createDrone, type Drone } from "@/lib/drone";
+import { DRONE_LOOT_USE_SECONDS, rollDroneLoot } from "@/lib/droneLoot";
 import { createWater, type Water } from "@/lib/water";
 import { createGame, BASE_PATH } from "@/lib/utils";
 import { DRONE_START_HEIGHT, loadCurrentPlace } from "@/lib/place";
 import { playChestHit } from "@/lib/chest-hit-sound";
 import { playPickaxeSwing, updateFootsteps } from "@/lib/field-sounds";
 import { selectLobbyTheme } from "@/lib/lobby-themes";
-import { gameStore, setStarted, setPaused, setFlying, setChestFound, setPickupMode, setGroundPower, setPickaxe, setFoundBanner, setBasket, setPodium, setLobby, setZoneIntro } from "@/lib/game-store";
+import {
+  gameStore,
+  setStarted,
+  setPaused,
+  setFlying,
+  setChestFound,
+  setPickupMode,
+  setGroundPower,
+  setPickaxe,
+  setFoundBanner,
+  setBasket,
+  setDroneCharges,
+  setPodium,
+  setLobby,
+  setZoneIntro,
+} from "@/lib/game-store";
 
 // --- Input definitions ---
 const GAMEPLAY_INPUTS = {
@@ -147,8 +163,8 @@ const DRONE_CAMERA_DISTANCE = 16;
 const DRONE_START_PHI = 0.95;
 /** How often the player position is posted to an embedding page (minimap), in seconds. */
 const POSITION_POST_INTERVAL = 0.1;
-/** One pickup: drone and sprint share this window. It does not renew itself. */
-const PICKUP_SECONDS = 10;
+/** Course (chaussures) · fenêtre courte. Le drone butin utilise `DRONE_LOOT_USE_SECONDS`. */
+const SPRINT_PICKUP_SECONDS = 10;
 const PICKUP_REACH = 1.6;
 const CHEST_REACH = 2.2;
 
@@ -172,6 +188,11 @@ export function swingPickaxe() {
   scriptInstance?.swingPickaxe();
 }
 
+/** Active une charge drone butin (clic UI) · durée `DRONE_LOOT_USE_SECONDS`. */
+export function activateDroneLoot() {
+  scriptInstance?.activateDroneLoot();
+}
+
 export class GameScript {
   private space: Space | null = null;
   private cleanup: (() => void) | null = null;
@@ -181,7 +202,16 @@ export class GameScript {
   private chests: { mesh: Object3D; target: boolean; blows: number; shake: number }[] = [];
   private shards: { mesh: Mesh; velocity: Vector3; spin: Vector3; life: number }[] = [];
   /** Same look for a trap and for the creator chest. Only this client can walk over it. */
-  private lootDrops: { mesh: Group; target: boolean; velocityY: number; ready: number; diamonds: number }[] = [];
+  private lootDrops: {
+    mesh: Group;
+    target: boolean;
+    velocityY: number;
+    ready: number;
+    diamonds: number;
+    kind: "diamonds" | "drone";
+  }[] = [];
+  /** Charges drone butin en inventaire · activation au clic. */
+  private droneCharges = 0;
   private heldPickaxe: Group | null = null;
   /** Rest pose in the hand. A swing raises above it, then chops back through it. */
   private pickaxeRestX = 0.45;
@@ -297,7 +327,15 @@ export class GameScript {
       const q = new URLSearchParams(window.location.search);
       const hits = Number(q.get("chestHits"));
       const power = Number(q.get("pickPower"));
-      this.chestHits = Number.isFinite(hits) && hits >= 1 ? Math.round(hits) : 4;
+      // Météo Trosor · wx/night (indépendant du drone loot).
+      const wx = (q.get("wx") ?? "").trim();
+      const night = q.get("night") === "1";
+      let weatherHits = Number.isFinite(hits) && hits >= 1 ? Math.round(hits) : 4;
+      if (wx === "pluie" || wx === "brouillard" || wx === "neige") {
+        weatherHits += 1;
+      }
+      if (night) weatherHits += 1;
+      this.chestHits = Math.max(1, weatherHits);
       this.pickaxePower = Number.isFinite(power) && power >= 1 ? Math.round(power) : 1;
       setPickaxe({
         pickaxe: true,
@@ -377,7 +415,14 @@ export class GameScript {
     this.inputs.Jump.onPerformed(() => {
       if (!this.flying) this.mover?.startJump();
     });
-    this.inputs.ToggleFly.onPerformed(() => this.setFlyingState(!this.flying));
+    this.inputs.ToggleFly.onPerformed(() => {
+      // Drop Maison · pas de vol libre · uniquement pendant un drone butin actif.
+      if (this.pickupMode) {
+        if (this.flying) this.setFlyingState(false);
+        return;
+      }
+      this.setFlyingState(!this.flying);
+    });
 
     // An embedding page (the opengeoworld web app) can toggle fly mode too: { type: "world:fly", on?: boolean }
     if (typeof window !== "undefined" && window.parent !== window) {
@@ -387,8 +432,8 @@ export class GameScript {
     // Wait for user to start
     this.setActive(false);
 
-    // Start as a drone high above the place (overview), unless the web app asked for on foot.
-    if (this.startInDrone) this.setFlyingState(true);
+    // Drop Maison (pickup) · toujours à pied. Hors Drop · overview drone si demandé.
+    if (this.startInDrone && !this.pickupMode) this.setFlyingState(true);
 
     // Reveal the scene now that camera and controls are set up
     await reveal();
@@ -409,6 +454,11 @@ export class GameScript {
 
   private onParentMessage = (e: MessageEvent) => {
     if (e.source !== window.parent || e.data?.type !== "world:fly" || !this.controlsActive) return;
+    // Drop Maison · ignore les toggles parent (vol libre retiré).
+    if (this.pickupMode) {
+      if (this.flying && e.data.on === false) this.setFlyingState(false);
+      return;
+    }
     const on = typeof e.data.on === "boolean" ? e.data.on : !this.flying;
     this.setFlyingState(on);
   };
@@ -454,7 +504,24 @@ export class GameScript {
    * collides with buildings); gravity off, Space climbs, Shift descends, faster horizontal speed.
    */
   toggleFlying() {
-    if (this.controlsActive) this.setFlyingState(!this.flying);
+    if (!this.controlsActive) return;
+    if (this.pickupMode) {
+      // Pendant un butin drone actif · Land seulement. Sinon · pas de vol libre.
+      if (this.flying) this.setFlyingState(false);
+      return;
+    }
+    this.setFlyingState(!this.flying);
+  }
+
+  /** Consomme 1 charge inventaire · vol `DRONE_LOOT_USE_SECONDS` puis atterrissage auto. */
+  activateDroneLoot() {
+    if (!this.controlsActive || this.lobby) return;
+    if (!this.pickupMode) return;
+    if (this.droneCharges <= 0) return;
+    if (this.powerLeft > 0) return;
+    this.droneCharges -= 1;
+    setDroneCharges(this.droneCharges);
+    this.grantPickup("fly");
   }
 
   private setFlyingState(on: boolean) {
@@ -699,11 +766,12 @@ export class GameScript {
     this.smashChest(chest);
   }
 
-  /** Last blow: the same sound already played. The chest breaks, then identical loot falls. */
+  /** Last blow: shards + loot packs (diamants · éventuellement drone rare). */
   private smashChest(chest: (typeof this.chests)[number]) {
     const parent = chest.mesh.parent;
     const origin = chest.mesh.position.clone();
     parent?.remove(chest.mesh);
+    const chestsBeforeSmash = this.chests.length;
     this.chests = this.chests.filter((entry) => entry !== chest);
     if (!parent) return;
     const material = new MeshStandardMaterial({ color: 0xd4a017, metalness: 0.45, roughness: 0.35 });
@@ -719,6 +787,59 @@ export class GameScript {
         life: 1.15,
       });
     }
+
+    // Pack diamants (toujours).
+    this.spawnLootDrop(parent, origin, {
+      kind: "diamonds",
+      target: chest.target,
+      diamonds: this.packDiamonds,
+      offsetX: 0,
+      offsetZ: 0,
+    });
+
+    // Drone butin · rareté = f(nombre de coffres sur la map au moment de la casse).
+    if (rollDroneLoot(chestsBeforeSmash)) {
+      this.spawnLootDrop(parent, origin, {
+        kind: "drone",
+        target: false,
+        diamonds: 0,
+        offsetX: 0.55,
+        offsetZ: -0.35,
+      });
+    }
+  }
+
+  private spawnLootDrop(
+    parent: Object3D,
+    origin: Vector3,
+    options: {
+      kind: "diamonds" | "drone";
+      target: boolean;
+      diamonds: number;
+      offsetX: number;
+      offsetZ: number;
+    },
+  ) {
+    const loot =
+      options.kind === "drone" ? this.dronePickup() : this.diamondLootMesh();
+    loot.position.set(
+      origin.x + options.offsetX,
+      origin.y + 0.55,
+      origin.z + options.offsetZ,
+    );
+    loot.userData.groundY = origin.y + 0.05;
+    parent.add(loot);
+    this.lootDrops.push({
+      mesh: loot,
+      target: options.target,
+      velocityY: 2.8,
+      ready: 0.45,
+      diamonds: options.diamonds,
+      kind: options.kind,
+    });
+  }
+
+  private diamondLootMesh() {
     const diamond = new MeshStandardMaterial({
       color: 0xe8fbff,
       emissive: 0x7dd3fc,
@@ -742,16 +863,7 @@ export class GameScript {
       gem.rotation.y = x * 4;
       loot.add(gem);
     }
-    loot.position.set(origin.x, origin.y + 0.55, origin.z);
-    loot.userData.groundY = origin.y + 0.05;
-    parent.add(loot);
-    this.lootDrops.push({
-      mesh: loot,
-      target: chest.target,
-      velocityY: 2.8,
-      ready: 0.45,
-      diamonds: this.packDiamonds,
-    });
+    return loot;
   }
 
   /**
@@ -794,16 +906,41 @@ export class GameScript {
       id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
       name,
       diamonds,
+      kind: "diamonds" as const,
     };
     setBasket([...gameStore.state.basket, entry]);
     this.announceLoot(name, diamonds, entry.id);
+    this.postBasketEntry(entry);
+  }
+
+  private collectDroneLoot() {
+    this.droneCharges += 1;
+    setDroneCharges(this.droneCharges);
+    const name = this.breakerName || "Joueur";
+    const entry = {
+      id: `drone-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      name: `${name} · Drone`,
+      diamonds: 0,
+      kind: "drone" as const,
+    };
+    setBasket([...gameStore.state.basket, entry]);
+    setFoundBanner(`Drone trouvé · ${this.droneCharges} charge(s) · clic pour voler`);
+    this.postBasketEntry(entry);
+  }
+
+  private postBasketEntry(entry: {
+    id: string;
+    name: string;
+    diamonds: number;
+    kind?: "diamonds" | "drone";
+  }) {
     if (!this.dropId) return;
     void fetch(`/api/drop-basket?drop=${encodeURIComponent(this.dropId)}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         ...entry,
-        username: this.breakerUsername || name,
+        username: this.breakerUsername || entry.name,
       }),
     }).catch(() => undefined);
   }
@@ -816,19 +953,22 @@ export class GameScript {
     const dropId = this.dropId;
     void fetch(`/api/drop-basket?drop=${encodeURIComponent(dropId)}`)
       .then((res) => (res.ok ? res.json() : null))
-      .then((rows: { id?: string; name?: string; diamonds?: number }[] | null) => {
+      .then((rows: { id?: string; name?: string; diamonds?: number; kind?: string }[] | null) => {
         if (!Array.isArray(rows) || this.dropId !== dropId) return;
         const basket = rows.flatMap((row) => {
           const id = String(row.id ?? "");
           const name = String(row.name ?? "").slice(0, 40);
           const diamonds = Number(row.diamonds);
+          const kind = row.kind === "drone" ? ("drone" as const) : ("diamonds" as const);
           if (!id || !name || !Number.isFinite(diamonds)) return [];
-          return [{ id, name, diamonds }];
+          return [{ id, name, diamonds, kind }];
         });
         if (basket.length < gameStore.state.basket.length) return;
         setBasket(basket);
         const latest = basket[basket.length - 1];
-        if (latest) this.announceLoot(latest.name, latest.diamonds, latest.id);
+        if (latest?.kind === "diamonds") {
+          this.announceLoot(latest.name, latest.diamonds, latest.id);
+        }
       })
       .catch(() => undefined);
   }
@@ -1130,26 +1270,22 @@ export class GameScript {
   }
 
   /**
-   * Shoes and drone pickups on the ground. Not the gold chest, and not a reward.
-   * Shoes sit low, to the west and the south. The drone pickups hover, to the north and the east,
-   * clear of the chest (8 m east of the spawn). A second item is ignored while the 10 s are running.
+   * Chaussures au sol seulement. Le drone n’est plus un pickup libre :
+   * il tombe éventuellement à la casse de coffre (butin rare).
    */
   private placePickups() {
     if (!this.pickupMode || !this._player?.parent) return;
     const origin = this._player.position;
-    const spots: { kind: "sprint" | "fly"; x: number; z: number }[] = [
+    const spots: { kind: "sprint"; x: number; z: number }[] = [
       { kind: "sprint", x: -28, z: 16 },
       { kind: "sprint", x: 16, z: 34 },
-      { kind: "fly", x: -14, z: -30 },
-      { kind: "fly", x: 34, z: -10 },
     ];
     for (const spot of spots) {
-      const mesh = spot.kind === "sprint" ? this.shoePickup() : this.dronePickup();
-      const lift = spot.kind === "sprint" ? 0.05 : 0.85;
-      mesh.position.set(origin.x + spot.x, origin.y + lift, origin.z + spot.z);
+      const mesh = this.shoePickup();
+      mesh.position.set(origin.x + spot.x, origin.y + 0.05, origin.z + spot.z);
       mesh.userData.kind = spot.kind;
       mesh.userData.baseY = mesh.position.y;
-      mesh.userData.bob = spot.kind === "sprint" ? 0.04 : 0.18;
+      mesh.userData.bob = 0.04;
       this._player.parent.add(mesh);
       this.pickups.push(mesh);
     }
@@ -1187,8 +1323,10 @@ export class GameScript {
 
   private grantPickup(kind: "sprint" | "fly") {
     this.powerKind = kind;
-    this.powerLeft = PICKUP_SECONDS;
-    setGroundPower(PICKUP_SECONDS, kind);
+    // Drone butin · `DRONE_LOOT_USE_SECONDS` (calibrable · ne pas changer sans validation).
+    const seconds = kind === "fly" ? DRONE_LOOT_USE_SECONDS : SPRINT_PICKUP_SECONDS;
+    this.powerLeft = seconds;
+    setGroundPower(seconds, kind);
     if (kind === "fly") this.setFlyingState(true);
   }
 
@@ -1275,8 +1413,12 @@ export class GameScript {
         if (this._player.position.distanceTo(drop.mesh.position) >= PICKUP_REACH) continue;
         drop.mesh.parent?.remove(drop.mesh);
         this.lootDrops.splice(i, 1);
-        this.collectDiamondPack(drop.diamonds);
-        if (drop.target) this.openPodium();
+        if (drop.kind === "drone") {
+          this.collectDroneLoot();
+        } else {
+          this.collectDiamondPack(drop.diamonds);
+          if (drop.target) this.openPodium();
+        }
       }
       const bob = performance.now() / 1000;
       for (const item of this.pickups) {
@@ -1288,9 +1430,11 @@ export class GameScript {
         for (let i = this.pickups.length - 1; i >= 0; i -= 1) {
           const item = this.pickups[i];
           if (this._player.position.distanceTo(item.position) >= PICKUP_REACH) continue;
+          // Sol · chaussures seulement (drone = butin coffre).
+          if (item.userData.kind !== "sprint") continue;
           item.parent?.remove(item);
           this.pickups.splice(i, 1);
-          this.grantPickup(item.userData.kind === "fly" ? "fly" : "sprint");
+          this.grantPickup("sprint");
           break;
         }
       }

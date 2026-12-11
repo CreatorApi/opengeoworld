@@ -89,13 +89,17 @@ export function JumpButton() {
         className="fixed flex flex-col items-center gap-3"
         style={{ right: Math.max(28, safe.right + 20), bottom: Math.max(28, safe.bottom + 16) }}
       >
-        {/* Montmartre: Fly exists only during the 10 s of a drone pickup. */}
-        {!lobby && (!pickupMode || (powerKind === "fly" && powerSeconds > 0)) && (
+        {/* Drop Maison · pas de Fly libre · Land seulement pendant un drone butin actif. */}
+        {!lobby && (!pickupMode ? true : flying && powerKind === "fly" && powerSeconds > 0) && (
           <button
             type="button"
             className={`${BUTTON} h-11 w-16 text-[10px] tracking-[0.14em]`}
             style={{ touchAction: "none" }}
-            onPointerDown={(event) => { event.preventDefault(); toggleFlying(); }}
+            onPointerDown={(event) => {
+              event.preventDefault();
+              if (pickupMode && !flying) return;
+              toggleFlying();
+            }}
           >
             {flying ? "Land" : "Fly"}
           </button>

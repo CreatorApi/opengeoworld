@@ -9,7 +9,7 @@ interface GameState {
   pickupMode: boolean;
   /** Seconds left on the current pickup. 0 means on foot, at normal speed. */
   powerSeconds: number;
-  /** Which ground item is active. Shoes and the drone pickup do not run together. */
+  /** Which ground item is active. Shoes and the drone loot do not run together. */
   powerKind: "none" | "sprint" | "fly";
   /** Montmartre: the pickaxe is required to break the chest. */
   pickaxe: boolean;
@@ -19,8 +19,10 @@ interface GameState {
   pickaxeNear: boolean;
   /** Large line after a player picks up a diamond pack. Visible to everyone in the Drop. */
   foundBanner: string | null;
-  /** Packs picked up during this Drop. Session only, not a wallet credit. */
-  basket: { id: string; name: string; diamonds: number }[];
+  /** Packs / items picked up during this Drop. Session only, not a wallet credit. */
+  basket: { id: string; name: string; diamonds: number; kind?: "diamonds" | "drone" }[];
+  /** Charges drone butin non utilisées · activation au clic UI. */
+  droneCharges: number;
   /** Ranked by points after the creator chest. The session stays open. */
   podium: { place: number; name: string; points: number }[] | null;
   /** Waiting room: walk on the chosen decoration, not in the city. */
@@ -43,6 +45,7 @@ export const gameStore = new Store<GameState>({
   pickaxeNear: false,
   foundBanner: null,
   basket: [],
+  droneCharges: 0,
   podium: null,
   lobby: false,
   zoneIntro: null,
@@ -84,8 +87,14 @@ export function setFoundBanner(foundBanner: string | null) {
   gameStore.update({ foundBanner });
 }
 
-export function setBasket(basket: { id: string; name: string; diamonds: number }[]) {
+export function setBasket(
+  basket: { id: string; name: string; diamonds: number; kind?: "diamonds" | "drone" }[],
+) {
   gameStore.update({ basket });
+}
+
+export function setDroneCharges(droneCharges: number) {
+  gameStore.update({ droneCharges: Math.max(0, Math.round(droneCharges)) });
 }
 
 export function setPodium(podium: { place: number; name: string; points: number }[] | null) {

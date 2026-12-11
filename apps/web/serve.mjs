@@ -156,8 +156,14 @@ function sanitizeBasket(text) {
   const name = String(raw?.name ?? raw?.displayName ?? username).replace(/[<>&]/g, '').trim().slice(0, 40);
   const diamonds = Number(raw?.diamonds);
   const id = String(raw?.id ?? '').replace(/[<>&]/g, '').trim().slice(0, 40);
+  const kind = raw?.kind === 'drone' ? 'drone' : 'diamonds';
   if (!id || !name || !Number.isFinite(diamonds)) return null;
-  return { id, name, diamonds: Math.max(0, Math.min(1_000_000, Math.round(diamonds))) };
+  return {
+    id,
+    name,
+    diamonds: Math.max(0, Math.min(1_000_000, Math.round(diamonds))),
+    kind,
+  };
 }
 
 function rankPodium(players) {

@@ -790,7 +790,8 @@ function postSafeArea() {
 function openWorld() {
   const query = new URLSearchParams(location.search);
   const onFoot = query.get('walk') === '1';
-  const pickup = query.get('drop') === 'dev_seed_montmartre' || query.get('drop') === 'dev_seed_ville';
+  // Drop Maison Trosor · walk + butin coffre (pioche) dès qu’un dropId est fourni.
+  const pickup = Boolean(query.get('drop')) || query.get('pickup') === '1';
   const pickPower = query.get('pickPower');
   const chestHits = query.get('chestHits');
   const player = query.get('player');
@@ -800,7 +801,9 @@ function openWorld() {
   const creator = query.get('creator');
   const diamonds = query.get('diamonds');
   const avatar = query.get('avatar');
-  const src = `${WORLD_URL}?t=${Date.now()}${onFoot ? '&autostart=1' : ''}${pickup ? '&pickup=1' : ''}${pickPower && chestHits ? `&pickPower=${encodeURIComponent(pickPower)}&chestHits=${encodeURIComponent(chestHits)}` : ''}${diamonds ? `&diamonds=${encodeURIComponent(diamonds)}` : ''}${player ? `&player=${encodeURIComponent(player)}` : ''}${user ? `&user=${encodeURIComponent(user)}` : ''}${drop ? `&drop=${encodeURIComponent(drop)}` : ''}${zone ? `&zone=${encodeURIComponent(zone)}` : ''}${creator ? `&creator=${encodeURIComponent(creator)}` : ''}${avatar ? `&avatar=${encodeURIComponent(avatar)}` : ''}`; // fresh load so the new place is read
+  const wx = query.get('wx');
+  const night = query.get('night');
+  const src = `${WORLD_URL}?t=${Date.now()}${onFoot ? '&autostart=1' : ''}${pickup ? '&pickup=1' : ''}${pickPower && chestHits ? `&pickPower=${encodeURIComponent(pickPower)}&chestHits=${encodeURIComponent(chestHits)}` : ''}${diamonds ? `&diamonds=${encodeURIComponent(diamonds)}` : ''}${player ? `&player=${encodeURIComponent(player)}` : ''}${user ? `&user=${encodeURIComponent(user)}` : ''}${drop ? `&drop=${encodeURIComponent(drop)}` : ''}${zone ? `&zone=${encodeURIComponent(zone)}` : ''}${creator ? `&creator=${encodeURIComponent(creator)}` : ''}${avatar ? `&avatar=${encodeURIComponent(avatar)}` : ''}${wx ? `&wx=${encodeURIComponent(wx)}` : ''}${night === '1' ? '&night=1' : ''}`; // fresh load so the new place is read
   const frame = $('world');
   const overlay = $('worldOverlay');
   overlay.innerHTML = '<div><div class="spinner"></div>Loading the world…</div>';
