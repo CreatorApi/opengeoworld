@@ -1,6 +1,6 @@
 /**
- * Pickaxe swing and footsteps, generated in the browser.
- * Kept under the Drop music, loud enough to read on a phone.
+ * Pickaxe dig + footsteps · Web Audio only (no sample files).
+ * Dig = crack pierre + clang métal · sec, court, percutant.
  */
 
 import { gameAudio } from "@/lib/game-audio";
@@ -12,53 +12,105 @@ function context(): AudioContext | null {
   return gameAudio();
 }
 
-function noiseBurst(audio: AudioContext, start: number, duration: number, frequency: number, q: number, gain: number) {
+/** Bruit filtré · attaque dure (pas de soft envelope longue). */
+function crackNoise(
+  audio: AudioContext,
+  dest: AudioNode,
+  start: number,
+  duration: number,
+  highpassHz: number,
+  peak: number,
+) {
   const length = Math.max(1, Math.floor(audio.sampleRate * duration));
   const buffer = audio.createBuffer(1, length, audio.sampleRate);
   const data = buffer.getChannelData(0);
   for (let i = 0; i < length; i += 1) {
-    const env = 1 - i / length;
-    data[i] = (Math.random() * 2 - 1) * env * env;
+    // Envelope très frontale · 80 % de l’énergie dans les 12 premiers ms.
+    const t = i / length;
+    const env = t < 0.12 ? 1 : Math.pow(1 - (t - 0.12) / 0.88, 2.4);
+    let sample = (Math.random() * 2 - 1) * env;
+    // Légère saturation · « claque » outil.
+    sample = Math.tanh(sample * 2.4);
+    data[i] = sample;
   }
   const source = audio.createBufferSource();
-  const filter = audio.createBiquadFilter();
+  const hp = audio.createBiquadFilter();
+  const bp = audio.createBiquadFilter();
   const amp = audio.createGain();
   source.buffer = buffer;
-  filter.type = "lowpass";
-  filter.frequency.setValueAtTime(frequency, start);
-  filter.Q.value = q;
-  amp.gain.setValueAtTime(gain, start);
+  hp.type = "highpass";
+  hp.frequency.setValueAtTime(highpassHz, start);
+  hp.Q.value = 0.7;
+  bp.type = "bandpass";
+  bp.frequency.setValueAtTime(highpassHz * 1.8, start);
+  bp.Q.value = 1.4;
+  amp.gain.setValueAtTime(peak, start);
   amp.gain.exponentialRampToValueAtTime(0.001, start + duration);
-  source.connect(filter);
-  filter.connect(amp);
-  amp.connect(audio.destination);
+  source.connect(hp);
+  hp.connect(bp);
+  bp.connect(amp);
+  amp.connect(dest);
   source.start(start);
   source.stop(start + duration + 0.02);
 }
 
-/** Air and a dull knock, when the pickaxe comes down. The chest adds its own metal hit. */
+/** Résonance métallique · square/saw · decay ultra court. */
+function metalRing(
+  audio: AudioContext,
+  dest: AudioNode,
+  start: number,
+  frequency: number,
+  peak: number,
+  decay: number,
+  type: OscillatorType,
+) {
+  const osc = audio.createOscillator();
+  const amp = audio.createGain();
+  const hp = audio.createBiquadFilter();
+  osc.type = type;
+  osc.frequency.setValueAtTime(frequency, start);
+  osc.frequency.exponentialRampToValueAtTime(Math.max(180, frequency * 0.55), start + decay);
+  hp.type = "highpass";
+  hp.frequency.setValueAtTime(280, start);
+  amp.gain.setValueAtTime(0.0001, start);
+  amp.gain.linearRampToValueAtTime(peak, start + 0.002);
+  amp.gain.exponentialRampToValueAtTime(0.001, start + decay);
+  osc.connect(hp);
+  hp.connect(amp);
+  amp.connect(dest);
+  osc.start(start);
+  osc.stop(start + decay + 0.02);
+}
+
+/**
+ * Vrai coup de pioche · roche + fer.
+ * Court (~90 ms) · aigus · pas de « nounours » grave.
+ */
 export function playPickaxeSwing() {
   const audio = context();
   if (!audio) return;
+  if (audio.state === "suspended") void audio.resume();
   const start = audio.currentTime;
-  noiseBurst(audio, start, 0.12, 1400, 0.7, 0.22);
-  const osc = audio.createOscillator();
-  const amp = audio.createGain();
-  osc.type = "sine";
-  osc.frequency.setValueAtTime(210, start + 0.02);
-  osc.frequency.exponentialRampToValueAtTime(90, start + 0.09);
-  amp.gain.setValueAtTime(0.0001, start);
-  amp.gain.linearRampToValueAtTime(0.32, start + 0.025);
-  amp.gain.exponentialRampToValueAtTime(0.001, start + 0.12);
-  osc.connect(amp);
-  amp.connect(audio.destination);
-  osc.start(start);
-  osc.stop(start + 0.14);
+
+  const master = audio.createGain();
+  master.gain.setValueAtTime(0.95, start);
+  master.connect(audio.destination);
+
+  // 1) Craquement pierre / gravier (passe-haut).
+  crackNoise(audio, master, start, 0.045, 1600, 0.85);
+  crackNoise(audio, master, start, 0.028, 3200, 0.55);
+
+  // 2) Clang tête de pioche (métal).
+  metalRing(audio, master, start, 1850, 0.38, 0.055, "square");
+  metalRing(audio, master, start, 2650, 0.22, 0.04, "sawtooth");
+  metalRing(audio, master, start, 980, 0.2, 0.07, "triangle");
+
+  // 3) Echo pierre sec (très court, pas un boom).
+  metalRing(audio, master, start + 0.008, 540, 0.12, 0.05, "triangle");
 }
 
 /**
  * One soft step each stride, only while walking on the ground.
- * `speed` is horizontal, in metres per second.
  */
 export function updateFootsteps(dt: number, moving: boolean, grounded: boolean, flying: boolean, speed: number) {
   if (!moving || !grounded || flying || speed < 0.35) {
@@ -73,6 +125,5 @@ export function updateFootsteps(dt: number, moving: boolean, grounded: boolean, 
   if (!audio) return;
   stepSide = 1 - stepSide;
   const start = audio.currentTime;
-  const pitch = stepSide === 0 ? 480 : 620;
-  noiseBurst(audio, start, 0.08, pitch, 0.8, speed > 5.2 ? 0.2 : 0.15);
+  crackNoise(audio, audio.destination, start, 0.06, stepSide === 0 ? 380 : 520, speed > 5.2 ? 0.18 : 0.12);
 }

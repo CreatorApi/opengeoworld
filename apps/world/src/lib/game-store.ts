@@ -29,6 +29,9 @@ interface GameState {
   lobby: boolean;
   /** Creator name, then the neighbourhood, shown once when the walk starts. */
   zoneIntro: { creator: string; zone: string } | null;
+  /** Cycle jour/nuit Trosor · source de vérité HUD (URL night=1 / wx). */
+  isNight: boolean;
+  weatherState: "soleil" | "pluie" | "brouillard" | "neige" | null;
 }
 
 export const gameStore = new Store<GameState>({
@@ -49,6 +52,8 @@ export const gameStore = new Store<GameState>({
   podium: null,
   lobby: false,
   zoneIntro: null,
+  isNight: false,
+  weatherState: null,
 });
 
 export function setFlying(flying: boolean) {
@@ -91,6 +96,12 @@ export function setBasket(
   basket: { id: string; name: string; diamonds: number; kind?: "diamonds" | "drone" }[],
 ) {
   gameStore.update({ basket });
+  const total = basket.reduce((sum, pack) => sum + pack.diamonds, 0);
+  try {
+    window.parent?.postMessage({ type: "world:basket", diamonds: total }, "*");
+  } catch {
+    /* hors iframe */
+  }
 }
 
 export function setDroneCharges(droneCharges: number) {
@@ -108,4 +119,25 @@ export function setPickaxe(state: {
   pickaxeNear?: boolean;
 }) {
   gameStore.update(state);
+}
+
+export function setDayNight(input: {
+  isNight: boolean;
+  weatherState?: "soleil" | "pluie" | "brouillard" | "neige" | null;
+}) {
+  const weatherState =
+    input.weatherState === undefined ? gameStore.state.weatherState : input.weatherState;
+  gameStore.update({ isNight: !!input.isNight, weatherState });
+  try {
+    window.parent?.postMessage(
+      {
+        type: "world:dayNight",
+        isNight: !!input.isNight,
+        weatherState,
+      },
+      "*",
+    );
+  } catch {
+    /* hors iframe */
+  }
 }

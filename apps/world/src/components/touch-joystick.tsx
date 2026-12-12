@@ -216,6 +216,8 @@ export function TouchJoystick() {
           touchAction: "none",
         }}
         onPointerDown={(event) => {
+          // Uniquement la zone joystick · n’avale pas les autres doigts (jump / HUD).
+          event.stopPropagation();
           unlockGameAudio();
           pointerIdRef.current = event.pointerId;
           event.currentTarget.setPointerCapture(event.pointerId);
@@ -225,14 +227,14 @@ export function TouchJoystick() {
           if (pointerIdRef.current !== event.pointerId) {
             return;
           }
-
+          event.stopPropagation();
           updateJoystick(event.clientX, event.clientY);
         }}
         onPointerUp={(event) => {
           if (pointerIdRef.current !== event.pointerId) {
             return;
           }
-
+          event.stopPropagation();
           event.currentTarget.releasePointerCapture(event.pointerId);
           resetJoystick();
         }}
@@ -240,7 +242,7 @@ export function TouchJoystick() {
           if (pointerIdRef.current !== event.pointerId) {
             return;
           }
-
+          event.stopPropagation();
           resetJoystick();
         }}
       >

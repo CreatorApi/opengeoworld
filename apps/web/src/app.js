@@ -715,6 +715,24 @@ function drawZoneMap() {
   if (zoneMap.self) drawDot(ctx, center + zoneMap.self.x * scale, center + zoneMap.self.z * scale, 12, '#F08A24');
 }
 
+/** Envoie les co-joueurs (lat/lng) au monde 3D en coords locales X est / −Z nord. */
+function pushPlayersToWorld(list) {
+  const origin = state.world?.origin;
+  const frame = $('world');
+  if (!origin || !frame?.contentWindow || !Array.isArray(list)) return;
+  const proj = makeProjection(origin.lat, origin.lon);
+  const players = list.flatMap((player) => {
+    const lat = Number(player.lat);
+    const lng = Number(player.lng);
+    if (!player.username || !Number.isFinite(lat) || !Number.isFinite(lng)) return [];
+    const [east, north] = proj.toLocal(lat, lng);
+    return [{ username: String(player.username), x: east, z: -north }];
+  });
+  try {
+    frame.contentWindow.postMessage({ type: 'world:players', players }, '*');
+  } catch { /* iframe pas prête */ }
+}
+
 async function pollDropPlayers() {
   if (!playMode) return;
   const drop = new URLSearchParams(location.search).get('drop');
@@ -723,7 +741,10 @@ async function pollDropPlayers() {
       const res = await fetch(`api/drop-players?drop=${encodeURIComponent(drop)}`, { cache: 'no-store' });
       if (res.ok) {
         const list = await res.json();
-        if (Array.isArray(list)) zoneMap.others = list;
+        if (Array.isArray(list)) {
+          zoneMap.others = list;
+          pushPlayersToWorld(list);
+        }
       }
     } catch { /* the circle and the local dot stay visible */ }
   }
@@ -757,8 +778,60 @@ $('flyToggle').addEventListener('click', () => {
 });
 
 window.addEventListener('message', (e) => {
+  // RN injecte world:equipment dans la page parent · relayer vers l’iframe jeu.
+  if (e.data?.type === 'world:equipment') {
+    const frame = $('world');
+    if (frame?.contentWindow && e.source !== frame.contentWindow) {
+      frame.contentWindow.postMessage(e.data, '*');
+    }
+    return;
+  }
   if (e.origin !== location.origin || e.source !== $('world').contentWindow) return;
   if (e.data?.type === 'world:player') onPlayer(e.data);
+  // FAB / micro / écoute (iframe) → Expo · multitouch pendant joystick.
+  if (
+    e.data?.type === 'trosor:openCharacter' ||
+    e.data?.type === 'trosor:toggleVoiceMic' ||
+    e.data?.type === 'trosor:toggleVoiceListen'
+  ) {
+    try {
+      window.ReactNativeWebView?.postMessage(JSON.stringify({ type: e.data.type }));
+    } catch {
+      /* hors RN */
+    }
+  }
+  // Monde prêt · demander un resync inventaire côté RN.
+  if (e.data?.type === 'world:ready') {
+    try {
+      window.ReactNativeWebView?.postMessage(JSON.stringify({ type: 'world:ready' }));
+    } catch {
+      /* hors RN */
+    }
+  }
+  // Panier diamants → chip HUD RN.
+  if (e.data?.type === 'world:basket') {
+    try {
+      window.ReactNativeWebView?.postMessage(
+        JSON.stringify({ type: 'world:basket', diamonds: e.data.diamonds ?? 0 }),
+      );
+    } catch {
+      /* hors RN */
+    }
+  }
+  // Jour/nuit → libellé chrono HUD RN.
+  if (e.data?.type === 'world:dayNight') {
+    try {
+      window.ReactNativeWebView?.postMessage(
+        JSON.stringify({
+          type: 'world:dayNight',
+          isNight: !!e.data.isNight,
+          weatherState: e.data.weatherState ?? null,
+        }),
+      );
+    } catch {
+      /* hors RN */
+    }
+  }
 });
 
 $('minimapToggle').addEventListener('click', () => {

@@ -8,6 +8,7 @@ import { activateDroneLoot, startGame, swingPickaxe } from "@/lib/game-script";
 import { DRONE_LOOT_USE_SECONDS } from "@/lib/droneLoot";
 import { useStore } from "@/hooks/use-store";
 import { JumpButton, isTouchScreen } from "./jump-button";
+import { RnHudTouchBridge } from "./rn-hud-touch-bridge";
 import { useParentSafeArea } from "./touch-joystick";
 
 function StartScreen() {
@@ -126,11 +127,11 @@ function FlyIndicator() {
   const chip = activePower ?? arrivalChip ?? otherChip;
   if (!chip) return null;
 
-  // Sous ZoneTitle / crédits · ne pas coller au bandeau quartier.
+  // Sous intro quartier compacte (~48+36) · tip transport plus bas.
   return (
     <div
       className={`fixed z-40 pointer-events-none select-none ${touch ? "left-3" : "left-1/2 -translate-x-1/2"}`}
-      style={{ top: Math.max(12, safe.top + 8) + 148 }}
+      style={{ top: Math.max(12, safe.top + 8) + 96 }}
     >
       {chip}
     </div>
@@ -140,62 +141,46 @@ function FlyIndicator() {
 function DiamondBasket() {
   const state = useStore(gameStore);
   const safe = useParentSafeArea();
-  const [open, setOpen] = useState(false);
   if (!state.started || !state.pickaxe) return null;
-  const total = state.basket.reduce((sum, pack) => sum + pack.diamonds, 0);
   const canActivateDrone =
     state.droneCharges > 0 && state.powerKind === "none" && state.powerSeconds <= 0;
+  /**
+   * Le pill « Panier · 💎 » est dans le HUD RN (4ᵉ chip, ex-soleil).
+   * Ici : bouton drone seulement (sous la barre chips RN).
+   */
+  const showDrone = state.droneCharges > 0 || state.powerKind === "fly";
+  if (!showDrone) return null;
   return (
     <div
       className="pointer-events-auto fixed z-40 flex flex-col items-end gap-2"
-      style={{ top: Math.max(12, safe.top + 8), right: Math.max(12, safe.right + 12) }}
+      style={{ top: Math.max(64, safe.top + 52), right: Math.max(12, safe.right + 12) }}
     >
       <button
         type="button"
-        className="rounded-full border border-white/30 bg-black/70 px-3 py-1.5 text-sm font-semibold text-white"
-        onClick={() => setOpen((value) => !value)}
+        disabled={!canActivateDrone}
+        className={`rounded-full border px-3 py-1.5 text-sm font-semibold ${
+          canActivateDrone
+            ? "border-sky-300/60 bg-sky-600/90 text-white"
+            : "border-white/20 bg-black/50 text-white/60"
+        }`}
+        onClick={() => {
+          if (!canActivateDrone) return;
+          unlockGameAudio();
+          activateDroneLoot();
+        }}
       >
-        {`Panier · ${total.toLocaleString("fr-FR")} 💎`}
+        {state.powerKind === "fly"
+          ? `Drone · ${state.powerSeconds} s`
+          : `Drone · ${state.droneCharges} · ${DRONE_LOOT_USE_SECONDS} s`}
       </button>
-      {state.droneCharges > 0 || state.powerKind === "fly" ? (
-        <button
-          type="button"
-          disabled={!canActivateDrone}
-          className={`rounded-full border px-3 py-1.5 text-sm font-semibold ${
-            canActivateDrone
-              ? "border-sky-300/60 bg-sky-600/90 text-white"
-              : "border-white/20 bg-black/50 text-white/60"
-          }`}
-          onClick={() => {
-            if (!canActivateDrone) return;
-            unlockGameAudio();
-            activateDroneLoot();
-          }}
-        >
-          {state.powerKind === "fly"
-            ? `Drone · ${state.powerSeconds} s`
-            : `Drone · ${state.droneCharges} · ${DRONE_LOOT_USE_SECONDS} s`}
-        </button>
-      ) : null}
-      {open ? (
-        <div className="mt-0 w-56 rounded-2xl bg-black/80 px-3 py-2 text-left text-white">
-          {state.basket.length === 0 ? (
-            <div className="py-1 text-sm text-white/70">Aucun butin pour l’instant.</div>
-          ) : state.basket.map((pack) => (
-            <div key={pack.id} className="flex items-center justify-between gap-2 py-1 text-sm">
-              <span className="min-w-0 truncate">{pack.name}</span>
-              <span className="tabular-nums text-sky-200">
-                {pack.kind === "drone"
-                  ? "🚁"
-                  : `${pack.diamonds.toLocaleString("fr-FR")} 💎`}
-              </span>
-            </div>
-          ))}
-        </div>
-      ) : null}
     </div>
   );
 }
+
+/**
+ * Fiche perso : bouton RN CharacterAvatarFab (city playfield), pas ici.
+ * Évite le doublon / mauvais placement safe-area dans l’iframe OGW.
+ */
 
 function Pickaxe() {
   const state = useStore(gameStore);
@@ -299,20 +284,27 @@ function ZoneTitle() {
 
   if (!state.started || !card || !intro) return null;
   const text = card === "creator" ? intro.creator : intro.zone;
+  // Sous ProximityTextChatHud (RN) · même stack que cityHudLayout + hauteur chat.
+  // chatTop = safe+92 · stream 120 + gap 6 + composer ~32 ≈ 158 · +8 marge.
+  const chatTop = Math.max(0, safe.top) + 52 + 40;
+  const chatBlockH = 120 + 6 + 32;
+  const topUnderChat = chatTop + chatBlockH + 8;
   return (
     <div
-      className="fixed left-4 right-4 z-40 pointer-events-none text-center transition-all duration-700 ease-out"
+      className="trosor-zone-intro pointer-events-none fixed z-40 max-w-[152px] transition-all duration-700 ease-out"
       style={{
-        top: Math.max(36, safe.top + 28),
+        top: topUnderChat,
+        left: Math.max(10, safe.left + 8),
+        right: "auto",
         opacity: visible ? 1 : 0,
-        transform: visible ? "translateY(0)" : "translateY(-18px)",
+        transform: visible ? "translateY(0)" : "translateY(8px)",
       }}
     >
-      <div className="mx-auto inline-block max-w-full rounded-2xl bg-black/55 px-6 py-3">
-        <div className="text-[11px] font-semibold uppercase tracking-[0.28em] text-white/70">
+      <div className="inline-block max-w-full rounded-xl bg-black/60 px-2.5 py-1.5 text-left shadow-lg">
+        <div className="text-[9px] font-semibold uppercase tracking-[0.18em] text-white/65">
           {card === "creator" ? "Créateur" : "Quartier"}
         </div>
-        <div className="mt-1 text-3xl font-bold leading-tight text-white drop-shadow-[0_2px_8px_rgba(0,0,0,0.65)]">
+        <div className="mt-0.5 text-sm font-semibold leading-snug text-white line-clamp-2">
           {text}
         </div>
       </div>
@@ -347,6 +339,8 @@ export function GameUI() {
       <DiamondBasket />
       <Pickaxe />
       <JumpButton />
+      {/* Multitouch iOS · 2ᵉ doigt pendant joystick → taps micro/son/avatar */}
+      <RnHudTouchBridge />
     </>
   );
 }

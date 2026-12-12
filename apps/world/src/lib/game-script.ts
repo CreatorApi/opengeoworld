@@ -27,6 +27,7 @@ import { DRONE_START_HEIGHT, loadCurrentPlace } from "@/lib/place";
 import { playChestHit } from "@/lib/chest-hit-sound";
 import { playPickaxeSwing, updateFootsteps } from "@/lib/field-sounds";
 import { selectLobbyTheme } from "@/lib/lobby-themes";
+import { RemoteAvatarLayer, type RemotePlayerPose } from "@/lib/remote-avatars";
 import {
   gameStore,
   setStarted,
@@ -38,6 +39,7 @@ import {
   setPickaxe,
   setFoundBanner,
   setBasket,
+  setDayNight,
   setDroneCharges,
   setPodium,
   setLobby,
@@ -213,6 +215,24 @@ export class GameScript {
   /** Charges drone butin en inventaire · activation au clic. */
   private droneCharges = 0;
   private heldPickaxe: Group | null = null;
+  /** Sync inventaire RN · false tant que hands ≠ pickaxe. */
+  private equippedPickaxe = false;
+  /** Dernier loadout reçu · réappliqué au start si le message arrive trop tôt. */
+  private pendingEquipment: {
+    hands?: string | null;
+    head?: string | null;
+    torso?: string | null;
+    feet?: string | null;
+    legs?: string | null;
+  } | null = null;
+  /** Co-joueurs / bots démo · visibles dans le monde 3D (sync world:players). */
+  private remoteAvatars = new RemoteAvatarLayer();
+  private remoteAvatarsAttached = false;
+  /**
+   * Pièces d’équipement parentées aux bones VRM (CPU anim).
+   * Clé = id pièce · retirées/recréées à chaque sync loadout.
+   */
+  private gearBonePieces = new Map<string, Group>();
   /** Rest pose in the hand. A swing raises above it, then chops back through it. */
   private pickaxeRestX = 0.45;
   private pickaxeRestZ = 0.35;
@@ -323,6 +343,17 @@ export class GameScript {
     this.pickupMode = typeof window !== "undefined"
       && new URLSearchParams(window.location.search).get("pickup") === "1";
     setPickupMode(this.pickupMode);
+    // Jour/nuit · toujours depuis l’URL (bridge → HUD RN).
+    if (typeof window !== "undefined") {
+      const qWeather = new URLSearchParams(window.location.search);
+      const wx = (qWeather.get("wx") ?? "").trim();
+      const night = qWeather.get("night") === "1";
+      const wxState =
+        wx === "pluie" || wx === "brouillard" || wx === "neige" || wx === "soleil"
+          ? (wx as "soleil" | "pluie" | "brouillard" | "neige")
+          : null;
+      setDayNight({ isNight: night, weatherState: wxState });
+    }
     if (this.pickupMode && typeof window !== "undefined") {
       const q = new URLSearchParams(window.location.search);
       const hits = Number(q.get("chestHits"));
@@ -424,9 +455,10 @@ export class GameScript {
       this.setFlyingState(!this.flying);
     });
 
-    // An embedding page (the opengeoworld web app) can toggle fly mode too: { type: "world:fly", on?: boolean }
-    if (typeof window !== "undefined" && window.parent !== window) {
+    // Parent iframe OU React Native WebView · world:fly / world:equipment
+    if (typeof window !== "undefined") {
       window.addEventListener("message", this.onParentMessage);
+      document.addEventListener("message", this.onParentMessage as EventListener);
     }
 
     // Wait for user to start
@@ -453,18 +485,379 @@ export class GameScript {
   }
 
   private onParentMessage = (e: MessageEvent) => {
-    if (e.source !== window.parent || e.data?.type !== "world:fly" || !this.controlsActive) return;
-    // Drop Maison · ignore les toggles parent (vol libre retiré).
-    if (this.pickupMode) {
-      if (this.flying && e.data.on === false) this.setFlyingState(false);
+    let data: unknown = e.data;
+    if (typeof data === "string") {
+      try {
+        data = JSON.parse(data);
+      } catch {
+        return;
+      }
+    }
+    if (!data || typeof data !== "object") return;
+    const msg = data as {
+      type?: string;
+      on?: boolean;
+      hands?: string | null;
+      head?: string | null;
+      torso?: string | null;
+      feet?: string | null;
+      legs?: string | null;
+      players?: RemotePlayerPose[];
+      x?: number;
+      y?: number;
+    };
+
+    // Inventaire RN → visuel in-game (pioche / casque / plastron / bottes / gants).
+    if (msg.type === "world:equipment") {
+      console.info("[Game] world:equipment reçu", {
+        hands: msg.hands ?? null,
+        head: msg.head ?? null,
+        torso: msg.torso ?? null,
+        feet: msg.feet ?? null,
+        legs: msg.legs ?? null,
+      });
+      this.applyEquipmentVisual(msg);
       return;
     }
-    const on = typeof e.data.on === "boolean" ? e.data.on : !this.flying;
+
+    // Co-joueurs 2D (API drop-players) → avatars 3D.
+    if (msg.type === "world:players") {
+      this.ensureRemoteAvatarsAttached();
+      this.remoteAvatars.sync(Array.isArray(msg.players) ? msg.players : []);
+      return;
+    }
+
+    if (msg.type !== "world:fly" || !this.controlsActive) return;
+    // iframe parent only for fly (évite le bruit RN).
+    if (e.source != null && e.source !== window.parent) return;
+    // Drop Maison · ignore les toggles parent (vol libre retiré).
+    if (this.pickupMode) {
+      if (this.flying && msg.on === false) this.setFlyingState(false);
+      return;
+    }
+    const on = typeof msg.on === "boolean" ? msg.on : !this.flying;
     this.setFlyingState(on);
   };
 
+  /**
+   * Applique le loadout inventaire Trosor au perso 3D (cycle complet).
+   * Équiper → pièces sur bones · déséquiper → clearGearBonePieces + pioche hidden.
+   */
+  applyEquipmentVisual(loadout: {
+    hands?: string | null;
+    head?: string | null;
+    torso?: string | null;
+    feet?: string | null;
+    legs?: string | null;
+  }) {
+    this.pendingEquipment = {
+      hands: loadout.hands ?? null,
+      head: loadout.head ?? null,
+      torso: loadout.torso ?? null,
+      feet: loadout.feet ?? null,
+      legs: loadout.legs ?? null,
+    };
+    this.equippedPickaxe = loadout.hands === "pickaxe";
+    if (!this._player) {
+      console.info("[Game] world:equipment en attente · player pas prêt");
+      return;
+    }
+    // Pioche · bone rightHand (créée une fois, visibility sync).
+    if (this.equippedPickaxe && this.pickupMode && !this.heldPickaxe) {
+      this.placeHeldPickaxe();
+    }
+    if (this.heldPickaxe) {
+      this.heldPickaxe.visible = this.equippedPickaxe && !this.flying;
+    }
+    this.syncGearToBones(loadout);
+  }
+
+  /** Retire toutes les pièces parentées aux bones (déséquipement). */
+  private clearGearBonePieces() {
+    for (const mesh of this.gearBonePieces.values()) {
+      mesh.parent?.remove(mesh);
+    }
+    this.gearBonePieces.clear();
+  }
+
+  /**
+   * Parentage VRM humanoid (scene.base.json · useCpuAnimation: true).
+   *
+   * | Pièce     | Bone(s)                                      |
+   * |-----------|----------------------------------------------|
+   * | casque    | head                                         |
+   * | manteau   | chest + left/right UpperArm + LowerArm       |
+   * | pantalon  | left/right UpperLeg + LowerLeg               |
+   * | bottes    | leftFoot / rightFoot                         |
+   * | pioche    | rightHand (heldPickaxe, hors de cette map)   |
+   *
+   * Limite : overlays primitives (pas de skinning cloth) · approximatif mais animé.
+   */
+  private syncGearToBones(loadout: {
+    hands?: string | null;
+    head?: string | null;
+    torso?: string | null;
+    feet?: string | null;
+    legs?: string | null;
+  }) {
+    this.clearGearBonePieces();
+    if (!this._player) return;
+
+    // 1) Casque · calotte ouverte · visage / yeux libres.
+    if (loadout.head === "helmet") {
+      this.attachGearPiece("helmet", "head", this.makeHelmetMesh(), {
+        x: 0,
+        y: 0.06,
+        z: 0,
+      });
+    }
+
+    // 2) T-shirt / manteau · chest (épaules→taille) + manches sur les bras.
+    // Proportions calées sur VRM human ~échelle 0.66 · tubes un peu plus larges que le mesh.
+    if (loadout.torso === "armor") {
+      const coatMat = new MeshStandardMaterial({
+        color: 0x34d399,
+        emissive: 0x065f46,
+        emissiveIntensity: 0.28,
+        roughness: 0.5,
+      });
+      // chest = centre du buste · descendre le volume pour couvrir jusqu’à la taille.
+      this.attachGearPiece("coatBody", "chest", this.makeCoatBody(coatMat), {
+        x: 0,
+        y: -0.12,
+        z: 0.02,
+      });
+      // Manches : centrées sur le segment d’os (Y négatif VRM).
+      this.attachGearPiece("coatLSleeve", "leftUpperArm", this.makeSleeve(coatMat, 0.28), {
+        x: 0,
+        y: -0.14,
+        z: 0,
+      });
+      this.attachGearPiece("coatRSleeve", "rightUpperArm", this.makeSleeve(coatMat, 0.28), {
+        x: 0,
+        y: -0.14,
+        z: 0,
+      });
+      this.attachGearPiece("coatLFore", "leftLowerArm", this.makeSleeve(coatMat, 0.22), {
+        x: 0,
+        y: -0.1,
+        z: 0,
+      });
+      this.attachGearPiece("coatRFore", "rightLowerArm", this.makeSleeve(coatMat, 0.22), {
+        x: 0,
+        y: -0.1,
+        z: 0,
+      });
+    }
+
+    // 3) Pantalon · ceinture bassin + cuisses + mollets (bassin→chevilles).
+    if (loadout.legs === "pants") {
+      const pantsMat = new MeshStandardMaterial({
+        color: 0xa78bfa,
+        emissive: 0x4c1d95,
+        emissiveIntensity: 0.2,
+        roughness: 0.58,
+      });
+      this.attachGearPiece("pantsWaist", "hips", this.makePantsWaist(pantsMat), {
+        x: 0,
+        y: -0.02,
+        z: 0,
+      });
+      // Cuisses · rayon large pour envelopper le mesh jambe.
+      this.attachGearPiece("pantsL", "leftUpperLeg", this.makeLimbTube(pantsMat, 0.078, 0.4), {
+        x: 0,
+        y: -0.2,
+        z: 0,
+      });
+      this.attachGearPiece("pantsR", "rightUpperLeg", this.makeLimbTube(pantsMat, 0.078, 0.4), {
+        x: 0,
+        y: -0.2,
+        z: 0,
+      });
+      this.attachGearPiece("pantsLLow", "leftLowerLeg", this.makeLimbTube(pantsMat, 0.062, 0.36), {
+        x: 0,
+        y: -0.18,
+        z: 0,
+      });
+      this.attachGearPiece("pantsRLow", "rightLowerLeg", this.makeLimbTube(pantsMat, 0.062, 0.36), {
+        x: 0,
+        y: -0.18,
+        z: 0,
+      });
+    }
+
+    // 4) Bottes · un pied = un bone.
+    if (loadout.feet === "boots") {
+      const bootMat = new MeshStandardMaterial({
+        color: 0x38bdf8,
+        emissive: 0x075985,
+        emissiveIntensity: 0.28,
+        roughness: 0.5,
+      });
+      this.attachGearPiece("bootL", "leftFoot", this.makeBoot(bootMat), {
+        x: 0,
+        y: -0.01,
+        z: 0.05,
+      });
+      this.attachGearPiece("bootR", "rightFoot", this.makeBoot(bootMat), {
+        x: 0,
+        y: -0.01,
+        z: 0.05,
+      });
+    }
+  }
+
+  private resolveBone(name: string): Object3D | null {
+    if (!this._player) return null;
+    try {
+      const bone = this._player.getBone(name as any);
+      return bone ?? null;
+    } catch (err) {
+      console.warn("[Game] getBone échoué", name, err);
+      return null;
+    }
+  }
+
+  private attachGearPiece(
+    id: string,
+    boneName: string,
+    mesh: Group,
+    local: { x: number; y: number; z: number },
+  ) {
+    const bone = this.resolveBone(boneName);
+    mesh.position.set(local.x, local.y, local.z);
+    mesh.name = `gear_${id}`;
+    if (bone) {
+      bone.add(mesh);
+    } else {
+      console.warn("[Game] bone manquant · skip pièce", boneName, id);
+      return;
+    }
+    this.gearBonePieces.set(id, mesh);
+  }
+
+  /**
+   * Casque mineur ouvert : calotte (hémisphère haut) + bord avant.
+   * Le bas du visage / yeux restent libres (phi limité · pas de sphère pleine).
+   */
+  private makeHelmetMesh(): Group {
+    const group = new Group();
+    const mat = new MeshStandardMaterial({
+      color: 0xfbbf24,
+      emissive: 0xb45309,
+      emissiveIntensity: 0.4,
+      roughness: 0.42,
+      metalness: 0.22,
+    });
+    // phiLength ≈ 0.48π → uniquement le dessus du crâne.
+    const dome = new Mesh(
+      new SphereGeometry(0.125, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.48),
+      mat,
+    );
+    dome.position.y = 0.04;
+    dome.renderOrder = 2;
+    // Visière / bord · au-dessus du front, pas devant les yeux.
+    const brim = new Mesh(
+      new BoxGeometry(0.2, 0.02, 0.08),
+      new MeshStandardMaterial({
+        color: 0xf59e0b,
+        emissive: 0xb45309,
+        emissiveIntensity: 0.28,
+        roughness: 0.5,
+      }),
+    );
+    brim.position.set(0, 0.01, 0.09);
+    // Protège-oreilles fins (côtés) · n’occultent pas le visage.
+    const earMat = mat;
+    const leftEar = new Mesh(new BoxGeometry(0.02, 0.06, 0.06), earMat);
+    leftEar.position.set(-0.11, -0.01, 0);
+    const rightEar = new Mesh(new BoxGeometry(0.02, 0.06, 0.06), earMat);
+    rightEar.position.set(0.11, -0.01, 0);
+    group.add(dome, brim, leftEar, rightEar);
+    return group;
+  }
+
+  /**
+   * T-shirt / manteau collé au buste VRM.
+   * Épaules plus larges, taille plus étroite, longueur jusqu’aux hanches.
+   * scale Z réduit pour coller au thorax (pas un tonneau).
+   */
+  private makeCoatBody(mat: MeshStandardMaterial): Group {
+    const group = new Group();
+    // Haut (épaules / poitrine)
+    const chest = new Mesh(new CylinderGeometry(0.13, 0.11, 0.22, 14), mat);
+    chest.scale.set(1.35, 1, 0.72);
+    chest.position.y = 0.1;
+    // Bas (ventre → taille)
+    const belly = new Mesh(new CylinderGeometry(0.11, 0.125, 0.2, 14), mat);
+    belly.scale.set(1.25, 1, 0.7);
+    belly.position.y = -0.1;
+    // Ourlet léger sur les hanches
+    const hem = new Mesh(new CylinderGeometry(0.13, 0.135, 0.06, 14), mat);
+    hem.scale.set(1.3, 1, 0.75);
+    hem.position.y = -0.22;
+    // Col ras-du-cou
+    const collar = new Mesh(new CylinderGeometry(0.07, 0.08, 0.04, 12), mat);
+    collar.scale.set(1.2, 1, 0.85);
+    collar.position.set(0, 0.22, 0.01);
+    group.add(chest, belly, hem, collar);
+    return group;
+  }
+
+  /** Manche cylindrique le long de l’os du bras (axe Y local VRM). */
+  private makeSleeve(mat: MeshStandardMaterial, length: number): Group {
+    const group = new Group();
+    const sleeve = new Mesh(
+      new CylinderGeometry(0.052, 0.048, length, 12),
+      mat,
+    );
+    group.add(sleeve);
+    return group;
+  }
+
+  /** Ceinture / bassin · relie les deux jambes du pantalon. */
+  private makePantsWaist(mat: MeshStandardMaterial): Group {
+    const group = new Group();
+    const waist = new Mesh(new CylinderGeometry(0.14, 0.15, 0.1, 14), mat);
+    waist.scale.set(1.15, 1, 0.78);
+    group.add(waist);
+    return group;
+  }
+
+  private makeLimbTube(mat: MeshStandardMaterial, radius: number, length: number): Group {
+    const group = new Group();
+    // Légère conicité · plus large en haut (cuisse / mollet).
+    group.add(
+      new Mesh(new CylinderGeometry(radius * 0.92, radius, length, 12), mat),
+    );
+    return group;
+  }
+
+  private makeBoot(mat: MeshStandardMaterial): Group {
+    const group = new Group();
+    const ankle = new Mesh(new CylinderGeometry(0.045, 0.05, 0.08, 10), mat);
+    ankle.position.y = 0.03;
+    const sole = new Mesh(new BoxGeometry(0.095, 0.032, 0.17), mat);
+    sole.position.set(0, -0.015, 0.035);
+    const toe = new Mesh(new BoxGeometry(0.085, 0.038, 0.07), mat);
+    toe.position.set(0, -0.005, 0.1);
+    group.add(ankle, sole, toe);
+    return group;
+  }
+
   dispose() {
-    if (typeof window !== "undefined") window.removeEventListener("message", this.onParentMessage);
+    if (typeof window !== "undefined") {
+      window.removeEventListener("message", this.onParentMessage);
+      document.removeEventListener("message", this.onParentMessage as EventListener);
+    }
+
+    this.remoteAvatars.dispose();
+    this.remoteAvatarsAttached = false;
+    this.clearGearBonePieces();
+    if (this.heldPickaxe) {
+      this.heldPickaxe.parent?.remove(this.heldPickaxe);
+      this.heldPickaxe = null;
+    }
 
     // Clean up space event handlers
     this.cleanup?.();
@@ -531,7 +924,7 @@ export class GameScript {
     this.flying = on;
     setFlying(on);
     this.drone?.setActive(on);
-    if (this.heldPickaxe) this.heldPickaxe.visible = !on;
+    if (this.heldPickaxe) this.heldPickaxe.visible = !on && this.equippedPickaxe;
     // Hide only the model: the camera rig stops aiming at targets whose `visible` is false.
     this._player?.setModelVisible(!on);
     if (this.cameraRig) {
@@ -578,6 +971,20 @@ export class GameScript {
     this.placeChest();
     this.placePickups();
     this.placeHeldPickaxe();
+    // Resync loadout (message RN peut arriver avant start / avant player ready).
+    if (this.pendingEquipment) {
+      this.applyEquipmentVisual(this.pendingEquipment);
+    }
+    try {
+      window.parent?.postMessage({ type: "world:ready" }, "*");
+    } catch {
+      /* hors iframe */
+    }
+    // Resync jour/nuit vers le HUD RN après ready.
+    setDayNight({
+      isNight: gameStore.state.isNight,
+      weatherState: gameStore.state.weatherState,
+    });
     this.space.start();
     // Drone start: once the camera is live (starting resets its distance), set the overview:
     // camera behind and above the drone, looking down onto the place.
@@ -716,6 +1123,8 @@ export class GameScript {
    */
   swingPickaxe() {
     if (!this.pickupMode || !this.controlsActive || !this._player) return;
+    // Pas de coup si la pioche n’est pas équipée (inventaire RN).
+    if (!this.equippedPickaxe) return;
     if (this.swingLeft > 0) return;
     this.swingLeft = this.swingDuration;
     this.swingStruck = false;
@@ -1105,6 +1514,8 @@ export class GameScript {
   private placeHeldPickaxe() {
     if (!this.pickupMode || !this._player || this.heldPickaxe) return;
     const group = this.pickaxeModel();
+    // Masquée tant que l’inventaire n’équipe pas une pioche (sync world:equipment).
+    group.visible = this.equippedPickaxe;
     let hand: { add: (child: Group) => void } | null = null;
     try {
       hand = this._player.getBone("rightHand");
@@ -1330,7 +1741,31 @@ export class GameScript {
     if (kind === "fly") this.setFlyingState(true);
   }
 
+  private ensureRemoteAvatarsAttached() {
+    if (this.remoteAvatarsAttached) return;
+    if (!this.space || !this._player) return;
+    const groundY = this._player.position.y ?? 0;
+    const scale = this._player.scale?.x ?? 0.66;
+    this.remoteAvatars.attach({
+      space: this.space,
+      groundY,
+      scale: Number.isFinite(scale) && scale > 0 ? scale : 0.66,
+      playerVrmUrl: this._player.vrmUrl ?? null,
+    });
+    this.remoteAvatarsAttached = true;
+  }
+
   onUpdate = (dt: number) => {
+    // Sol des remotes · suit le sol du joueur à pied (pas le y drone).
+    if (
+      this.remoteAvatarsAttached &&
+      this._player &&
+      this.mover?.grounded &&
+      !this.flying
+    ) {
+      this.remoteAvatars.setGroundY(this._player.position.y);
+    }
+    this.remoteAvatars.update(dt);
     if (this.controlsActive && this.mover) {
       const v = this.mover.velocity;
       updateFootsteps(dt, this.mover.isMoving, this.mover.grounded, this.flying, Math.hypot(v.x, v.z));
@@ -1368,7 +1803,8 @@ export class GameScript {
         if (this.swingLeft > 0) {
           this.swingLeft = Math.max(0, this.swingLeft - dt);
           const t = 1 - this.swingLeft / this.swingDuration;
-          if (!this.swingSounded && t >= 0.56) {
+          // Son d’impact à la descente · un peu avant le contact visuel (latence perçue ↓).
+          if (!this.swingSounded && t >= 0.5) {
             this.swingSounded = true;
             playPickaxeSwing();
           }
@@ -1384,7 +1820,7 @@ export class GameScript {
         }
         this.heldPickaxe.rotation.x = this.pickaxeRestX + offsetX;
         this.heldPickaxe.rotation.z = this.pickaxeRestZ + offsetZ;
-        this.heldPickaxe.visible = !this.flying;
+        this.heldPickaxe.visible = this.equippedPickaxe && !this.flying;
       }
       for (let i = this.shards.length - 1; i >= 0; i -= 1) {
         const shard = this.shards[i];
