@@ -726,7 +726,14 @@ function pushPlayersToWorld(list) {
     const lng = Number(player.lng);
     if (!player.username || !Number.isFinite(lat) || !Number.isFinite(lng)) return [];
     const [east, north] = proj.toLocal(lat, lng);
-    return [{ username: String(player.username), x: east, z: -north }];
+    const levelRaw = Number(player.level);
+    return [{
+      username: String(player.username),
+      displayName: String(player.displayName || player.username),
+      level: Number.isFinite(levelRaw) ? Math.max(1, Math.min(50, Math.round(levelRaw))) : 1,
+      x: east,
+      z: -north,
+    }];
   });
   try {
     frame.contentWindow.postMessage({ type: 'world:players', players }, '*');
@@ -779,7 +786,7 @@ $('flyToggle').addEventListener('click', () => {
 
 window.addEventListener('message', (e) => {
   // RN injecte world:equipment dans la page parent · relayer vers l’iframe jeu.
-  if (e.data?.type === 'world:equipment') {
+  if (e.data?.type === 'world:equipment' || e.data?.type === 'trosor:creatorTeleport') {
     const frame = $('world');
     if (frame?.contentWindow && e.source !== frame.contentWindow) {
       frame.contentWindow.postMessage(e.data, '*');
@@ -788,14 +795,39 @@ window.addEventListener('message', (e) => {
   }
   if (e.origin !== location.origin || e.source !== $('world').contentWindow) return;
   if (e.data?.type === 'world:player') onPlayer(e.data);
-  // FAB / micro / écoute (iframe) → Expo · multitouch pendant joystick.
+  // FAB / micro / écoute / inventaire (iframe) → Expo · multitouch pendant joystick.
   if (
     e.data?.type === 'trosor:openCharacter' ||
     e.data?.type === 'trosor:toggleVoiceMic' ||
-    e.data?.type === 'trosor:toggleVoiceListen'
+    e.data?.type === 'trosor:toggleVoiceListen' ||
+    e.data?.type === 'trosor:characterSheetQuery' ||
+    e.data?.type === 'trosor:voiceHudQuery'
   ) {
     try {
       window.ReactNativeWebView?.postMessage(JSON.stringify({ type: e.data.type }));
+    } catch {
+      /* hors RN */
+    }
+  }
+  if (e.data?.type === 'trosor:characterSheetAction') {
+    try {
+      window.ReactNativeWebView?.postMessage(
+        JSON.stringify({
+          type: 'trosor:characterSheetAction',
+          kind: e.data.kind,
+          index: e.data.index,
+          slot: e.data.slot,
+        }),
+      );
+    } catch {
+      /* hors RN */
+    }
+  }
+  if (e.data?.type === 'trosor:keyboardDismiss') {
+    try {
+      window.ReactNativeWebView?.postMessage(
+        JSON.stringify({ type: 'trosor:keyboardDismiss' }),
+      );
     } catch {
       /* hors RN */
     }
@@ -808,11 +840,68 @@ window.addEventListener('message', (e) => {
       /* hors RN */
     }
   }
+  if (e.data?.type === 'world:chestsSeeded' || e.data?.type === 'world:chestOpenRequest') {
+    try {
+      window.ReactNativeWebView?.postMessage(JSON.stringify(e.data));
+    } catch {
+      /* hors RN */
+    }
+  }
   // Panier diamants → chip HUD RN.
+  if (e.data?.type === 'world:chestOpened') {
+    try {
+      window.ReactNativeWebView?.postMessage(
+        JSON.stringify({
+          type: 'world:chestOpened',
+          dropId: e.data.dropId,
+          chest_role: e.data.chest_role,
+        }),
+      );
+    } catch {
+      /* hors RN */
+    }
+  }
+  if (e.data?.type === 'world:lootPicked') {
+    try {
+      window.ReactNativeWebView?.postMessage(
+        JSON.stringify({
+          type: 'world:lootPicked',
+          dropId: e.data.dropId,
+          loot_kind: e.data.loot_kind,
+        }),
+      );
+    } catch {
+      /* hors RN */
+    }
+  }
   if (e.data?.type === 'world:basket') {
     try {
       window.ReactNativeWebView?.postMessage(
         JSON.stringify({ type: 'world:basket', diamonds: e.data.diamonds ?? 0 }),
+      );
+    } catch {
+      /* hors RN */
+    }
+  }
+  if (e.data?.type === 'world:matchStacks') {
+    try {
+      window.ReactNativeWebView?.postMessage(
+        JSON.stringify({ type: 'world:matchStacks', stacks: e.data.stacks ?? {} }),
+      );
+    } catch {
+      /* hors RN */
+    }
+  }
+  // Points classement coffre → classement mondial RN.
+  if (e.data?.type === 'world:rankingPoints') {
+    try {
+      window.ReactNativeWebView?.postMessage(
+        JSON.stringify({
+          type: 'world:rankingPoints',
+          points: e.data.points ?? 0,
+          dropId: e.data.dropId,
+          username: e.data.username,
+        }),
       );
     } catch {
       /* hors RN */
@@ -869,6 +958,7 @@ function openWorld() {
   const chestHits = query.get('chestHits');
   const player = query.get('player');
   const user = query.get('user');
+  const lvl = query.get('lvl');
   const drop = query.get('drop');
   const zone = query.get('zone');
   const creator = query.get('creator');
@@ -876,7 +966,8 @@ function openWorld() {
   const avatar = query.get('avatar');
   const wx = query.get('wx');
   const night = query.get('night');
-  const src = `${WORLD_URL}?t=${Date.now()}${onFoot ? '&autostart=1' : ''}${pickup ? '&pickup=1' : ''}${pickPower && chestHits ? `&pickPower=${encodeURIComponent(pickPower)}&chestHits=${encodeURIComponent(chestHits)}` : ''}${diamonds ? `&diamonds=${encodeURIComponent(diamonds)}` : ''}${player ? `&player=${encodeURIComponent(player)}` : ''}${user ? `&user=${encodeURIComponent(user)}` : ''}${drop ? `&drop=${encodeURIComponent(drop)}` : ''}${zone ? `&zone=${encodeURIComponent(zone)}` : ''}${creator ? `&creator=${encodeURIComponent(creator)}` : ''}${avatar ? `&avatar=${encodeURIComponent(avatar)}` : ''}${wx ? `&wx=${encodeURIComponent(wx)}` : ''}${night === '1' ? '&night=1' : ''}`; // fresh load so the new place is read
+  const radiusQ = query.get('radius');
+  const src = `${WORLD_URL}?t=${Date.now()}${onFoot ? '&autostart=1' : ''}${pickup ? '&pickup=1' : ''}${pickPower && chestHits ? `&pickPower=${encodeURIComponent(pickPower)}&chestHits=${encodeURIComponent(chestHits)}` : ''}${diamonds ? `&diamonds=${encodeURIComponent(diamonds)}` : ''}${player ? `&player=${encodeURIComponent(player)}` : ''}${user ? `&user=${encodeURIComponent(user)}` : ''}${lvl ? `&lvl=${encodeURIComponent(lvl)}` : ''}${drop ? `&drop=${encodeURIComponent(drop)}` : ''}${zone ? `&zone=${encodeURIComponent(zone)}` : ''}${creator ? `&creator=${encodeURIComponent(creator)}` : ''}${avatar ? `&avatar=${encodeURIComponent(avatar)}` : ''}${wx ? `&wx=${encodeURIComponent(wx)}` : ''}${night === '1' ? '&night=1' : ''}${radiusQ ? `&radius=${encodeURIComponent(radiusQ)}` : ''}`; // fresh load so the new place is read
   const frame = $('world');
   const overlay = $('worldOverlay');
   overlay.innerHTML = '<div><div class="spinner"></div>Loading the world…</div>';

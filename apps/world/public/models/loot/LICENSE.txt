@@ -1,0 +1,37 @@
+Butins 3D Drop · fichiers servis sous /world/models/loot/
+
+diamond.glb
+  Titre : Fantasy Diamond
+  Auteur : Grab3D
+  Source : https://grab3d.com/models/props/fantasy-diamond/
+  Fichier : https://grab3d.com/dl/fantasy-diamond/fantasy-diamond.glb
+  Licence : CC0 1.0 Universal (https://creativecommons.org/publicdomain/zero/1.0/)
+  Licence jointe au téléchargement : https://grab3d.com/dl/fantasy-diamond/LICENSE.txt
+  Taille ronde brillant, facettes, transmission glTF. 1 262 triangles, 72 Ko.
+  Copie inchangée du GLB téléchargé.
+  Remplace l’ancien Gem Poly by Google (CC-BY 3.0), moins facetté et sans transmission.
+
+gift-card.glb
+  Titre : Pickup Key Card
+  Auteur : Quaternius
+  Source : https://poly.pizza/m/EDvCEBvs8k
+  Pack d’origine : Quaternius (https://quaternius.com), modèle publié en CC0 1.0 sur Poly Pizza.
+  Fichier : https://static.poly.pizza/1dd9cceb-d8ce-48bc-b747-fc0420ae58d3.glb
+  Licence : CC0 1.0 Universal (https://creativecommons.org/publicdomain/zero/1.0/)
+  Aucune carte cadeau titrée n’était publiée sur Poly Pizza, Kenney, Quaternius ou OpenGameArt.
+  Ce modèle est la carte 3D CC0 la plus proche, sans connexion Sketchfab.
+  Copie inchangée du GLB téléchargé.
+
+coin.glb
+  Titre : Coin
+  Auteur : Quaternius
+  Source déjà dans le projet : apps/web/public/models/coffres/raw/quaternius-coin.glb
+  Licence : CC0 1.0 Universal (pack Quaternius, voir models/coffres/LICENSE.txt)
+  Copie pour que le monde /world puisse la charger.
+
+shop-item.glb
+  Titre : snowman-hat
+  Auteur : Kenney (Holiday Kit)
+  Source déjà dans le projet : assets/shop/kenney-holiday/snowman-hat.glb
+  Licence : CC0 1.0 Universal (assets/shop/kenney-holiday/LICENSE.txt)
+  Copie pour le butin « objet boutique » du coffre recherché.

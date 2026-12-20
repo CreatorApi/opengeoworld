@@ -4,7 +4,7 @@
  * Durée d'utilisation au clic · calibrable.
  * Ne pas changer sans validation produit explicite.
  */
-export const DRONE_LOOT_USE_SECONDS = 10;
+export const DRONE_LOOT_USE_SECONDS = 15;
 
 /**
  * Probabilité qu’un drone tombe à la casse d’un coffre.

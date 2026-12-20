@@ -1,0 +1,5 @@
+Sources coffres 3D · Quaternius (https://quaternius.com)
+Licence : CC0 1.0 Universal (domaine public) — indiqué par le pack Ultimate Ultimate / Ultimate Gold Chests.
+
+Fichiers `raw/quaternius-*.glb` = sources.
+`pirate-treasure-chest-skull.glb` et `pirate-treasure-chest-closed-skull.glb` = assemblage Trosor (CC0 + décor procédural Trosor, pas un design licencié One Piece).

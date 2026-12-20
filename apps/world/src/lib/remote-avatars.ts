@@ -1,12 +1,18 @@
 /**
  * Avatars distants (bots démo / co-joueurs) · mêmes VRM que le joueur,
- * look/couleur distincts · marche idle/walk fluide (world:players).
+ * look/couleur distincts · marche face avant (même convention que Mover).
+ *
+ * Orientation VRM : Mover utilise
+ *   atan2(dx, dz) + Math.PI  (componentType !== "model")
+ * Sans le +π, le clip "walk" avance pendant que le corps regarde l’arrière.
  */
 import type { AvatarComponent, Space } from "@opengeoworld/engine";
-import { Vector3 } from "three";
+import { CanvasTexture, Quaternion, Sprite, SpriteMaterial, Vector3 } from "three";
 
 export type RemotePlayerPose = {
   username: string;
+  displayName?: string;
+  level?: number;
   x: number;
   z: number;
 };
@@ -15,8 +21,51 @@ type RemoteEntry = {
   avatar: AvatarComponent;
   target: Vector3;
   anim: "idle" | "walk";
-  yaw: number;
+  /** Quaternion courant (slerp / rotateTowards). */
+  quat: Quaternion;
+  targetQuat: Quaternion;
+  badge: Sprite;
+  badgeKey: string;
 };
+
+export function playerBadgeKey(displayName: string, level: number): string {
+  return `${displayName}|${level}`;
+}
+
+export function makePlayerBadge(displayName: string, level: number): Sprite | null {
+  if (typeof document === "undefined") return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = 320;
+  canvas.height = 112;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  ctx.fillStyle = "rgba(12, 16, 22, 0.84)";
+  ctx.beginPath();
+  ctx.roundRect(8, 8, 304, 96, 22);
+  ctx.fill();
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#F8FAFC";
+  ctx.font = "700 26px sans-serif";
+  ctx.fillText(displayName.slice(0, 18), 160, 38);
+  ctx.fillStyle = "#FDE047";
+  ctx.font = "700 22px sans-serif";
+  ctx.fillText(`DropTrozor ${level}`, 160, 72);
+  const texture = new CanvasTexture(canvas);
+  const material = new SpriteMaterial({ map: texture, transparent: true, depthTest: false });
+  const badge = new Sprite(material);
+  badge.scale.set(1.35, 0.48, 1);
+  badge.renderOrder = 20;
+  return badge;
+}
+
+function cleanLevel(level: number | undefined): number {
+  return Number.isFinite(level) ? Math.max(1, Math.min(50, Math.round(level as number))) : 1;
+}
+
+function cleanName(player: RemotePlayerPose): string {
+  return (player.displayName || player.username).replace(/[<>&]/g, "").trim().slice(0, 40) || player.username;
+}
 
 /** Même chemins que utils PLAYER_LOOK_URLS · corps VRM joueur, couleurs distinctes. */
 const REMOTE_LOOK_URLS = [
@@ -34,7 +83,13 @@ const DEFAULT_PLAYER_VRM = "/engine-assets/vrms/human.vrm";
 /** Aligné game-script SPEED. */
 const WALK_SPEED = 4;
 const AVATAR_SCALE = 0.66;
-const MOVE_EPS = 0.04;
+/** Hystérésis anim · évite idle↔walk qui clignote. */
+const WALK_START_DIST = 0.12;
+const WALK_STOP_DIST = 0.05;
+/** Décalage face VRM · identique Mover._applyRotation (avatar ≠ model). */
+const VRM_FACING_OFFSET = Math.PI;
+
+const UP = new Vector3(0, 1, 0);
 
 function hashIndex(username: string, modulo: number): number {
   let hash = 0;
@@ -54,11 +109,9 @@ function safeComponentId(username: string): string {
   return `remote-${username.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48)}`;
 }
 
-function lerpAngle(from: number, to: number, t: number): number {
-  let delta = to - from;
-  while (delta > Math.PI) delta -= Math.PI * 2;
-  while (delta < -Math.PI) delta += Math.PI * 2;
-  return from + delta * t;
+/** Yaw monde pour un VRM qui avance dans la direction (dx, dz). */
+function facingYaw(dx: number, dz: number): number {
+  return Math.atan2(dx, dz) + VRM_FACING_OFFSET;
 }
 
 export class RemoteAvatarLayer {
@@ -68,7 +121,7 @@ export class RemoteAvatarLayer {
   private playerVrmUrl = DEFAULT_PLAYER_VRM;
   private entries = new Map<string, RemoteEntry>();
   private spawning = new Set<string>();
-  private scratch = new Vector3();
+  private scratchPos = new Vector3();
 
   attach(opts: {
     space: Space;
@@ -78,9 +131,10 @@ export class RemoteAvatarLayer {
   }) {
     this.space = opts.space;
     this.groundY = opts.groundY ?? 0;
-    this.scale = Number.isFinite(opts.scale) && (opts.scale as number) > 0
-      ? (opts.scale as number)
-      : AVATAR_SCALE;
+    this.scale =
+      Number.isFinite(opts.scale) && (opts.scale as number) > 0
+        ? (opts.scale as number)
+        : AVATAR_SCALE;
     const url = (opts.playerVrmUrl ?? "").trim();
     this.playerVrmUrl = url || DEFAULT_PLAYER_VRM;
   }
@@ -102,6 +156,18 @@ export class RemoteAvatarLayer {
       const entry = this.entries.get(player.username);
       if (entry) {
         entry.target.set(player.x, this.groundY, player.z);
+        const name = cleanName(player);
+        const level = cleanLevel(player.level);
+        const key = playerBadgeKey(name, level);
+        if (key !== entry.badgeKey) {
+          const next = makePlayerBadge(name, level);
+          if (next && this.space) {
+            entry.badge.parent?.remove(entry.badge);
+            this.space.add(next);
+            entry.badge = next;
+            entry.badgeKey = key;
+          }
+        }
         continue;
       }
       if (!this.spawning.has(player.username)) {
@@ -142,7 +208,6 @@ export class RemoteAvatarLayer {
         { transient: true },
       )) as AvatarComponent;
 
-      // Pas de collision joueur · proxy cinématique.
       try {
         (avatar as any).collider?.setEnabled?.(false);
         avatar.rigidBody?.colliders?.forEach((c: { setEnabled?: (v: boolean) => void }) => {
@@ -152,14 +217,25 @@ export class RemoteAvatarLayer {
         /* moteur sans API collider */
       }
 
-      avatar.play("idle", { fadeIn: 0.15, loop: "repeat", persist: true });
+      avatar.play("idle", { fadeIn: 0.2, loop: "repeat", persist: true });
 
+      const name = cleanName(player);
+      const level = cleanLevel(player.level);
+      const badge = makePlayerBadge(name, level);
+      if (!badge) return;
+      space.add(badge);
+
+      const quat = new Quaternion().copy(avatar.quaternion);
       this.entries.set(player.username, {
         avatar,
         target: new Vector3(player.x, this.groundY, player.z),
         anim: "idle",
-        yaw: avatar.rotation.y,
+        quat,
+        targetQuat: quat.clone(),
+        badge,
+        badgeKey: playerBadgeKey(name, level),
       });
+      badge.position.set(player.x, this.groundY + 2.15, player.z);
     } catch (error) {
       console.warn("[remote-avatars] spawn failed", player.username, error);
     } finally {
@@ -167,34 +243,41 @@ export class RemoteAvatarLayer {
     }
   }
 
-  private setAnim(entry: RemoteEntry, next: "idle" | "walk") {
-    if (entry.anim === next) return;
+  private setAnim(entry: RemoteEntry, next: "idle" | "walk", speed = 1) {
+    if (entry.anim === next) {
+      // Ajuste le timeScale sans rejouer le clip (évite reset / moonwalk).
+      try {
+        (entry.avatar as any)._avatar?.vrm?.setAnimationSpeed?.(speed);
+      } catch {
+        /* ignore */
+      }
+      return;
+    }
     entry.anim = next;
     entry.avatar.play(next, {
-      fadeIn: 0.18,
+      fadeIn: 0.22,
       loop: "repeat",
       persist: true,
       stopAll: true,
+      speed,
     });
   }
 
-  private placeAvatar(entry: RemoteEntry, x: number, y: number, z: number, yaw: number) {
-    const { avatar } = entry;
-    this.scratch.set(x, y, z);
-    avatar.position.copy(this.scratch);
-    avatar.rotation.y = yaw;
-    entry.yaw = yaw;
+  private commitPose(entry: RemoteEntry, x: number, y: number, z: number) {
+    const { avatar, quat } = entry;
+    this.scratchPos.set(x, y, z);
+    avatar.position.copy(this.scratchPos);
+    avatar.quaternion.copy(quat);
     try {
-      avatar.rigidBody?.teleport(this.scratch, avatar.quaternion);
+      avatar.rigidBody?.teleport(this.scratchPos, quat);
     } catch {
       /* pas de rigidbody */
     }
   }
 
-  /** Déplacement à vitesse marche + anim idle/walk. */
+  /** Déplacement à vitesse marche · face = direction du pas (+π VRM). */
   update(dt: number) {
     const stepDt = Math.max(0, Math.min(0.05, dt));
-    const turn = 1 - Math.exp(-10 * stepDt);
 
     for (const entry of this.entries.values()) {
       const { avatar, target } = entry;
@@ -203,17 +286,36 @@ export class RemoteAvatarLayer {
       const dz = target.z - avatar.position.z;
       const dist = Math.hypot(dx, dz);
 
-      if (dist > MOVE_EPS) {
+      const shouldWalk =
+        entry.anim === "walk" ? dist > WALK_STOP_DIST : dist > WALK_START_DIST;
+
+      if (shouldWalk && dist > 1e-6) {
+        const dirX = dx / dist;
+        const dirZ = dz / dist;
         const step = Math.min(dist, WALK_SPEED * stepDt);
-        const nx = avatar.position.x + (dx / dist) * step;
-        const nz = avatar.position.z + (dz / dist) * step;
-        const facing = Math.atan2(dx, dz);
-        const yaw = lerpAngle(entry.yaw, facing, turn);
-        this.placeAvatar(entry, nx, this.groundY, nz, yaw);
-        this.setAnim(entry, "walk");
+        const nx = avatar.position.x + dirX * step;
+        const nz = avatar.position.z + dirZ * step;
+
+        // Face dans le sens du déplacement réel (pas l’inverse).
+        entry.targetQuat.setFromAxisAngle(UP, facingYaw(dirX, dirZ));
+        const angle = entry.quat.angleTo(entry.targetQuat);
+        if (angle > 1e-4) {
+          // Même courbe que Mover · tourne vite si grand écart.
+          const force = 10 + 10 * Math.min(1, angle / Math.PI);
+          entry.quat.rotateTowards(entry.targetQuat, Math.min(stepDt * force, 1));
+        } else {
+          entry.quat.copy(entry.targetQuat);
+        }
+
+        this.commitPose(entry, nx, this.groundY, nz);
+        entry.badge.position.set(nx, this.groundY + 2.15, nz);
+        // Vitesse anim ~ vitesse réelle (ralentit près de la cible).
+        const speedFactor = Math.max(0.75, Math.min(1.15, step / (WALK_SPEED * stepDt || 1)));
+        this.setAnim(entry, "walk", speedFactor);
       } else {
-        this.placeAvatar(entry, target.x, this.groundY, target.z, entry.yaw);
-        this.setAnim(entry, "idle");
+        this.commitPose(entry, target.x, this.groundY, target.z);
+        entry.badge.position.set(target.x, this.groundY + 2.15, target.z);
+        this.setAnim(entry, "idle", 1);
       }
     }
   }
@@ -224,6 +326,7 @@ export class RemoteAvatarLayer {
     } catch {
       /* déjà disposé */
     }
+    entry.badge.parent?.remove(entry.badge);
     this.entries.delete(username);
   }
 

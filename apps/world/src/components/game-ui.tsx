@@ -171,7 +171,7 @@ function DiamondBasket() {
       >
         {state.powerKind === "fly"
           ? `Drone · ${state.powerSeconds} s`
-          : `Drone · ${state.droneCharges} · ${DRONE_LOOT_USE_SECONDS} s`}
+          : `Drone +${state.droneCharges}`}
       </button>
     </div>
   );
@@ -258,55 +258,83 @@ function ZoneTitle() {
   const state = useStore(gameStore);
   const safe = useParentSafeArea();
   const intro = state.zoneIntro;
-  const [card, setCard] = useState<"creator" | "zone" | null>(null);
+  const [slide, setSlide] = useState<"creator" | "zone" | null>(null);
   const [visible, setVisible] = useState(false);
+
+  const creatorName = intro?.creator?.trim() ?? "";
+  const placeName = intro?.zone?.trim() ?? "";
 
   useEffect(() => {
     if (!state.started || state.lobby || !intro) return;
-    const plan: { at: number; card: "creator" | "zone" | null; shown: boolean }[] = [];
+    if (!creatorName && !placeName) return;
+    const FADE_MS = 700;
+    const plan: { at: number; slide: "creator" | "zone" | null; shown: boolean }[] = [];
     let at = 0;
-    const show = (card: "creator" | "zone", hold: number) => {
-      plan.push({ at, card, shown: false });
-      plan.push({ at: at + 40, card, shown: true });
+    const queue = (which: "creator" | "zone", hold: number) => {
+      plan.push({ at, slide: which, shown: false });
+      plan.push({ at: at + 40, slide: which, shown: true });
       at += 40 + hold;
-      plan.push({ at, card, shown: false });
-      at += 800;
+      plan.push({ at, slide: which, shown: false });
+      at += FADE_MS;
     };
-    if (intro.creator) show("creator", 1700);
-    if (intro.zone) show("zone", 2600);
-    plan.push({ at, card: null, shown: false });
-    const timers = plan.map((step) => window.setTimeout(() => {
-      setCard(step.card);
-      setVisible(step.shown);
-    }, step.at));
+    if (creatorName) queue("creator", 2200);
+    if (placeName) queue("zone", 2600);
+    plan.push({ at, slide: null, shown: false });
+    const timers = plan.map((step) =>
+      window.setTimeout(() => {
+        setSlide(step.slide);
+        setVisible(step.shown);
+      }, step.at),
+    );
     return () => timers.forEach((timer) => window.clearTimeout(timer));
-  }, [state.started, state.lobby, intro]);
+  }, [state.started, state.lobby, intro, creatorName, placeName]);
 
-  if (!state.started || !card || !intro) return null;
-  const text = card === "creator" ? intro.creator : intro.zone;
-  // Sous ProximityTextChatHud (RN) · même stack que cityHudLayout + hauteur chat.
-  // chatTop = safe+92 · stream 120 + gap 6 + composer ~32 ≈ 158 · +8 marge.
+  if (!state.started || !intro || (!creatorName && !placeName) || !slide) return null;
+  // Vide entre tête du perso (centre écran) et barre « Dire quelque chose » · sous le fil chat.
   const chatTop = Math.max(0, safe.top) + 52 + 40;
-  const chatBlockH = 120 + 6 + 32;
-  const topUnderChat = chatTop + chatBlockH + 8;
+  const streamBottom = chatTop + 120;
+  const inputBottom = streamBottom + 6 + 32;
+  const viewH = typeof window !== "undefined" ? window.innerHeight : 700;
+  const headBand = viewH * 0.4;
+  const belowInputGap = 54;
+  const voidMid =
+    inputBottom +
+    belowInputGap +
+    Math.max(8, (headBand - inputBottom - belowInputGap) * 0.35);
+  const bannerTop = Math.round(
+    Math.max(streamBottom + 10, voidMid, inputBottom + belowInputGap),
+  );
   return (
     <div
-      className="trosor-zone-intro pointer-events-none fixed z-40 max-w-[152px] transition-all duration-700 ease-out"
+      className="trosor-zone-intro pointer-events-none fixed z-40 w-[min(300px,90vw)] transition-all duration-700 ease-out"
       style={{
-        top: topUnderChat,
-        left: Math.max(10, safe.left + 8),
+        top: bannerTop,
+        left: "50%",
         right: "auto",
         opacity: visible ? 1 : 0,
-        transform: visible ? "translateY(0)" : "translateY(8px)",
+        transform: visible
+          ? "translateX(-50%) translateY(0)"
+          : "translateX(-50%) translateY(8px)",
       }}
     >
-      <div className="inline-block max-w-full rounded-xl bg-black/60 px-2.5 py-1.5 text-left shadow-lg">
-        <div className="text-[9px] font-semibold uppercase tracking-[0.18em] text-white/65">
-          {card === "creator" ? "Créateur" : "Quartier"}
-        </div>
-        <div className="mt-0.5 text-sm font-semibold leading-snug text-white line-clamp-2">
-          {text}
-        </div>
+      <div className="w-full rounded-xl border border-white/20 bg-gradient-to-r from-violet-950/80 via-slate-900/75 to-violet-950/80 px-4 py-2 text-center shadow-[0_10px_28px_rgba(0,0,0,0.38)] backdrop-blur-md">
+        <p className="truncate text-[11px] leading-snug text-white/95">
+          {slide === "creator" ? (
+            <>
+              <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-violet-200/85">
+                Créateur :
+              </span>{" "}
+              <span className="font-semibold text-white">{creatorName}</span>
+            </>
+          ) : (
+            <>
+              <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-sky-200/85">
+                Quartier :
+              </span>{" "}
+              <span className="font-semibold text-white">{placeName}</span>
+            </>
+          )}
+        </p>
       </div>
     </div>
   );
@@ -339,7 +367,7 @@ export function GameUI() {
       <DiamondBasket />
       <Pickaxe />
       <JumpButton />
-      {/* Multitouch iOS · 2ᵉ doigt pendant joystick → taps micro/son/avatar */}
+      {/* Multitouch iOS · 2ᵉ doigt pendant joystick → micro/son/avatar/inventaire */}
       <RnHudTouchBridge />
     </>
   );

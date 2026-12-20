@@ -20,6 +20,7 @@ import {
 import type { MoverAnimLocomotionState } from "@opengeoworld/engine/controls";
 import {
   BoxGeometry,
+  CanvasTexture,
   ConeGeometry,
   CylinderGeometry,
   DoubleSide,
@@ -30,21 +31,25 @@ import {
   Object3D,
   OctahedronGeometry,
   Quaternion,
+  Raycaster,
   SphereGeometry,
+  Sprite,
+  SpriteMaterial,
+  Vector2,
   Vector3,
   type Material,
 } from "three";
 import { createDrone, type Drone } from "@/lib/drone";
 import { DRONE_LOOT_USE_SECONDS } from "@/lib/droneLoot";
 import { pointChestCountForRadius, rollPointChestLoot } from "@/lib/pointChestLoot";
-import { makePirateChestMesh, preloadPirateChest } from "@/lib/pirate-chest";
+import { makePirateChestMesh, makeTargetLootMesh, preloadLootModels, preloadPirateChest } from "@/lib/pirate-chest";
 import { createWater, type Water } from "@/lib/water";
 import { createGame, BASE_PATH } from "@/lib/utils";
 import { DRONE_START_HEIGHT, loadCurrentPlace } from "@/lib/place";
 import { playChestHit } from "@/lib/chest-hit-sound";
 import { playPickaxeSwing, updateFootsteps } from "@/lib/field-sounds";
 import { selectLobbyTheme } from "@/lib/lobby-themes";
-import { RemoteAvatarLayer, type RemotePlayerPose } from "@/lib/remote-avatars";
+import { makePlayerBadge, RemoteAvatarLayer, type RemotePlayerPose } from "@/lib/remote-avatars";
 import {
   gameStore,
   setStarted,
@@ -218,7 +223,16 @@ export class GameScript {
   private _player: AvatarComponent | null = null;
   private chest: Object3D | null = null;
   /** Identical chests. `target` is the creator lot. It is never shown before the pickup. */
-  private chests: { mesh: Object3D; target: boolean; blows: number; shake: number }[] = [];
+  private chests: {
+    id: string;
+    mesh: Object3D;
+    target: boolean;
+    blows: number;
+    hp: number;
+    shake: number;
+    opening?: boolean;
+  }[] = [];
+  private chestSeq = 0;
   private shards: { mesh: Mesh; velocity: Vector3; spin: Vector3; life: number }[] = [];
   /** Same look for a trap and for the creator chest. Only this client can walk over it. */
   private lootDrops: {
@@ -229,6 +243,13 @@ export class GameScript {
     diamonds: number;
     kind: "diamonds" | "drone";
   }[] = [];
+  /** Instant où le coffre cible peut apparaître · jamais affiché au joueur. */
+  private wantedAt = 0;
+  private wantedSpawned = false;
+  private lootTapBound = false;
+  private lootPointer = { x: 0, y: 0, down: false };
+  private readonly lootRay = new Raycaster();
+  private readonly lootNdc = new Vector2();
   /** Charges drone butin en inventaire · activation au clic. */
   private droneCharges = 0;
   private heldPickaxe: Group | null = null;
@@ -245,6 +266,7 @@ export class GameScript {
   /** Co-joueurs / bots démo · visibles dans le monde 3D (sync world:players). */
   private remoteAvatars = new RemoteAvatarLayer();
   private remoteAvatarsAttached = false;
+  private playerLevelBadge: Sprite | null = null;
   /**
    * Pièces d’équipement parentées aux bones VRM (CPU anim).
    * Clé = id pièce · retirées/recréées à chaque sync loadout.
@@ -268,6 +290,12 @@ export class GameScript {
   private dropId = "";
   /** Roofs kept because a jump from a ledge reaches them. Null until the place is rebuilt. */
   private chestRoofs: { x: number; y: number; z: number }[] | null = null;
+  /** Rayon du modèle 3D (m) · repli si l’URL monde n’a pas `radius`. */
+  private placeRadiusM = 100;
+  /** Relances si le joueur n’est pas encore dans la scène au premier spawn. */
+  private chestSpawnTries = 0;
+  /** Hauteur du joueur au dernier essai · attendre qu’il soit posé au sol. */
+  private chestSpawnLastY: number | null = null;
   /** End-of-match points. Ranking uses this number. No earning formula is defined yet. */
   private scorePoints = 0;
   /** Diamonds in one pack for this Drop. Session loot only, not a wallet credit. */
@@ -283,7 +311,11 @@ export class GameScript {
   private powerKind: "none" | "sprint" | "fly" = "none";
   /** Chest toughness, in blows of a pickaxe of power 1. */
   private chestHits = 4;
+  /** PV du coffre · 100 de base, +10 par cran de résistance déjà prévu (météo, nuit, réglage). */
+  private chestMaxHp = 100;
   private pickaxePower = 1;
+  /** Force de la pioche équipée · PV retirés à chaque coup. */
+  private pickaxeForce = 10;
   private pickaxeNear = false;
 
   // Control primitives
@@ -328,6 +360,9 @@ export class GameScript {
     const lobbyTheme = this.lobby ? selectLobbyTheme(params?.get("theme")) : null;
     const place = this.lobby ? null : await loadCurrentPlace();
     this.chestRoofs = place?.meta.chestRoofs ?? null;
+    const metaRadius = place?.meta.radius_m;
+    this.placeRadiusM =
+      typeof metaRadius === "number" && metaRadius > 0 ? metaRadius : 100;
     if (!place && !this.lobby) console.info("[world] no place saved yet: build one in the web app first");
     const { space, reveal } = await createGame({
       baseUrl: BASE_PATH,
@@ -345,6 +380,7 @@ export class GameScript {
       console.warn("[Game] Player avatar not found");
       return;
     }
+    this.attachPlayerLevelBadge();
 
     // Input system
     this.inputs = createInputs(GAMEPLAY_INPUTS);
@@ -384,6 +420,7 @@ export class GameScript {
       }
       if (night) weatherHits += 1;
       this.chestHits = Math.max(1, weatherHits);
+      this.chestMaxHp = 100 + Math.max(0, this.chestHits - 4) * 10;
       this.pickaxePower = Number.isFinite(power) && power >= 1 ? Math.round(power) : 1;
       const spectator = q.get("spectator") === "1";
       setPickaxe({
@@ -399,6 +436,8 @@ export class GameScript {
       this.dropId = (q.get("drop") ?? "").replace(/[<>&]/g, "").trim().slice(0, 80);
       const diamonds = Number(q.get("diamonds"));
       if (Number.isFinite(diamonds) && diamonds > 0) this.packDiamonds = Math.min(1_000_000, Math.round(diamonds));
+      const wantedInMs = Number(q.get("wantedInMs"));
+      this.wantedAt = Date.now() + (Number.isFinite(wantedInMs) ? Math.max(0, wantedInMs) : 0);
     }
     const radius = place?.meta.radius_m;
     this.walkLimit = this.lobby ? 22 : typeof radius === "number" && radius > 0 ? radius * 0.95 : 0;
@@ -477,6 +516,7 @@ export class GameScript {
     if (typeof window !== "undefined") {
       window.addEventListener("message", this.onParentMessage);
       document.addEventListener("message", this.onParentMessage as EventListener);
+      if (this.pickupMode) this.bindLootTap();
     }
 
     // Wait for user to start
@@ -520,12 +560,36 @@ export class GameScript {
       torso?: string | null;
       feet?: string | null;
       legs?: string | null;
+      pickaxePower?: number;
+      pickaxeForce?: number;
       players?: RemotePlayerPose[];
       x?: number;
       y?: number;
+      lat?: number;
+      lng?: number;
     };
 
     // Inventaire RN → visuel in-game (pioche / casque / plastron / bottes / gants).
+    if (msg.type === "trosor:chestOpenResult") {
+      const chestId = String((msg as { chestId?: string }).chestId || "");
+      const chest = this.chests.find((entry) => entry.id === chestId);
+      if (!chest) return;
+      const ok = (msg as { ok?: boolean }).ok === true;
+      if (!ok) {
+        chest.opening = false;
+        chest.hp = Math.max(this.pickaxeForce, 1);
+        setFoundBanner("Ouverture refusée par le serveur");
+        return;
+      }
+      this.smashChest(
+        chest,
+        (msg as { loot?: { kind?: string; rankingPoints?: number } }).loot ?? null,
+        (msg as { spawned?: { id: string; x: number; y: number; z: number; hp: number } | null }).spawned ??
+          null,
+      );
+      return;
+    }
+
     if (msg.type === "world:equipment") {
       console.info("[Game] world:equipment reçu", {
         hands: msg.hands ?? null,
@@ -534,6 +598,23 @@ export class GameScript {
         feet: msg.feet ?? null,
         legs: msg.legs ?? null,
       });
+      // Puissance de la pioche équipée · plus elle est haute, moins il faut de coups.
+      const power = Number(msg.pickaxePower);
+      if (Number.isFinite(power) && power >= 1) {
+        this.pickaxePower = Math.max(1, Math.round(power));
+      }
+      const force = Number(msg.pickaxeForce);
+      if (Number.isFinite(force) && force >= 1) {
+        this.pickaxeForce = Math.max(1, Math.round(force));
+      }
+      if ((Number.isFinite(power) && power >= 1) || (Number.isFinite(force) && force >= 1)) {
+        setPickaxe({
+          pickaxe: true,
+          pickaxePower: this.pickaxePower,
+          pickaxeBlowsLeft: this.blowsNeeded(),
+          pickaxeNear: this.pickaxeNear,
+        });
+      }
       this.applyEquipmentVisual(msg);
       return;
     }
@@ -541,7 +622,10 @@ export class GameScript {
     // Co-joueurs 2D (API drop-players) → avatars 3D.
     if (msg.type === "world:players") {
       this.ensureRemoteAvatarsAttached();
-      this.remoteAvatars.sync(Array.isArray(msg.players) ? msg.players : []);
+      const others = (Array.isArray(msg.players) ? msg.players : []).filter(
+        (player) => player.username !== this.breakerUsername,
+      );
+      this.remoteAvatars.sync(others);
       return;
     }
 
@@ -974,6 +1058,7 @@ export class GameScript {
     if (typeof window !== "undefined") {
       window.removeEventListener("message", this.onParentMessage);
       document.removeEventListener("message", this.onParentMessage as EventListener);
+      this.unbindLootTap();
     }
 
     this.remoteAvatars.dispose();
@@ -1222,8 +1307,14 @@ export class GameScript {
   }
 
   // Called every frame when game is running (via space.use)
-  private blowsNeeded() {
-    return Math.ceil(this.chestHits / this.pickaxePower);
+  /** Coups restants affichés · les PV se vident de la force de la pioche. */
+  private blowsNeeded(hp = this.chestMaxHp) {
+    return Math.max(1, Math.ceil(Math.max(0, hp) / this.pickaxeForce));
+  }
+
+  private hitsLeft(chest: { hp: number }) {
+    if (chest.hp <= 0) return 0;
+    return Math.ceil(chest.hp / this.pickaxeForce);
   }
 
   private nearestChest() {
@@ -1290,22 +1381,82 @@ export class GameScript {
       return;
     }
     chest.blows += 1;
+    chest.hp = Math.max(0, chest.hp - this.pickaxeForce);
     chest.shake = 0.16;
     const needed = this.blowsNeeded();
-    const left = Math.max(0, needed - chest.blows);
+    const left = this.hitsLeft(chest);
     playChestHit(chest.blows, needed);
     setPickaxe({ pickaxe: true, pickaxeBlowsLeft: left, pickaxeNear: true });
-    if (left > 0) return;
-    this.smashChest(chest);
+    if (chest.hp > 0) return;
+    this.requestChestOpen(chest);
+  }
+
+  /** Dernier coup · le butin n’est donné qu’après l’accord du serveur. */
+  private requestChestOpen(chest: (typeof this.chests)[number]) {
+    if (chest.opening) return;
+    chest.opening = true;
+    chest.hp = 0;
+    try {
+      window.parent?.postMessage(
+        {
+          type: "world:chestOpenRequest",
+          dropId: this.dropId || undefined,
+          chestId: chest.id,
+          wanted: chest.target,
+        },
+        "*",
+      );
+    } catch {
+      chest.opening = false;
+      chest.hp = this.pickaxeForce;
+    }
+  }
+
+  private announceChestStock() {
+    try {
+      window.parent?.postMessage(
+        {
+          type: "world:chestsSeeded",
+          dropId: this.dropId || undefined,
+          chests: this.chests.map((chest) => ({
+            id: chest.id,
+            x: chest.mesh.position.x,
+            y: chest.mesh.position.y,
+            z: chest.mesh.position.z,
+            hp: chest.hp,
+            wanted: chest.target,
+          })),
+        },
+        "*",
+      );
+    } catch {
+      /* hors iframe */
+    }
   }
 
   /** Last blow: shards + loot packs (diamants · éventuellement drone rare). */
-  private smashChest(chest: (typeof this.chests)[number]) {
+  private smashChest(
+    chest: (typeof this.chests)[number],
+    serverLoot?: { kind?: string; rankingPoints?: number } | null,
+    spawned?: { id: string; x: number; y: number; z: number; hp: number } | null,
+  ) {
     const parent = chest.mesh.parent;
     const origin = chest.mesh.position.clone();
     parent?.remove(chest.mesh);
     const chestsBeforeSmash = this.chests.length;
     this.chests = this.chests.filter((entry) => entry !== chest);
+    try {
+      window.parent?.postMessage(
+        {
+          type: "world:chestOpened",
+          dropId: this.dropId || undefined,
+          chest_role: chest.target ? "target" : "point",
+        },
+        "*",
+      );
+    } catch {
+      /* hors iframe */
+    }
     if (!parent) return;
     const material = new MeshStandardMaterial({ color: 0xd4a017, metalness: 0.45, roughness: 0.35 });
     for (let i = 0; i < 8; i += 1) {
@@ -1321,7 +1472,29 @@ export class GameScript {
       });
     }
 
-    const loot = rollPointChestLoot();
+    if (chest.target) {
+      void preloadLootModels().then(() => {
+        if (!parent.parent && !parent) return;
+        this.spawnLootDrop(parent, origin, {
+          kind: "diamonds",
+          target: true,
+          diamonds: this.packDiamonds,
+          offsetX: 0,
+          offsetZ: 0,
+        });
+        setFoundBanner("Diamant · touche pour ramasser");
+      });
+      void chestsBeforeSmash;
+      this.respawnPointChest(parent, origin, spawned);
+      return;
+    }
+
+    const loot = serverLoot?.kind
+      ? {
+          kind: serverLoot.kind as "ranking_points" | "drone" | "speed_pct" | "force",
+          rankingPoints: serverLoot.rankingPoints,
+        }
+      : rollPointChestLoot();
     if (loot.kind === "drone") {
       this.spawnLootDrop(parent, origin, {
         kind: "drone",
@@ -1342,6 +1515,7 @@ export class GameScript {
             points: pts,
             dropId: this.dropId || undefined,
             username: this.breakerUsername || this.breakerName || undefined,
+            serverCredited: Boolean(serverLoot?.kind),
           },
           "*",
         );
@@ -1352,16 +1526,33 @@ export class GameScript {
       setFoundBanner(loot.kind === "speed_pct" ? "Vitesse +10 %" : "Force +10 %");
     }
     void chestsBeforeSmash;
-    this.respawnPointChest(parent, origin);
+    this.respawnPointChest(parent, origin, spawned);
   }
 
-  private respawnPointChest(parent: Object3D, from: Vector3) {
+  private respawnPointChest(
+    parent: Object3D,
+    from: Vector3,
+    spawned?: { id: string; x: number; y: number; z: number; hp: number } | null,
+  ) {
     const mesh = this.chestMesh();
-    const angle = Math.random() * Math.PI * 2;
-    const dist = 10 + Math.random() * 16;
-    mesh.position.set(from.x + Math.cos(angle) * dist, from.y, from.z + Math.sin(angle) * dist);
+    if (spawned) {
+      mesh.position.set(spawned.x, spawned.y, spawned.z);
+    } else {
+      const angle = Math.random() * Math.PI * 2;
+      const dist = 10 + Math.random() * 16;
+      mesh.position.set(from.x + Math.cos(angle) * dist, from.y, from.z + Math.sin(angle) * dist);
+    }
     parent.add(mesh);
-    this.chests.push({ mesh, target: false, blows: 0, shake: 0 });
+    this.chestSeq += 1;
+    this.chests.push({
+      id: spawned?.id || `local-${this.chestSeq}`,
+      mesh,
+      target: false,
+      blows: 0,
+      hp: spawned?.hp || this.chestMaxHp,
+      shake: 0,
+    });
+    if (!spawned) this.announceChestStock();
   }
 
   private spawnLootDrop(
@@ -1395,6 +1586,8 @@ export class GameScript {
   }
 
   private diamondLootMesh() {
+    const downloaded = makeTargetLootMesh("diamond");
+    if (downloaded) return downloaded;
     const diamond = new MeshStandardMaterial({
       color: 0xe8fbff,
       emissive: 0x7dd3fc,
@@ -1466,6 +1659,14 @@ export class GameScript {
     setBasket([...gameStore.state.basket, entry]);
     this.announceLoot(name, diamonds, entry.id);
     this.postBasketEntry(entry);
+    try {
+      window.parent?.postMessage(
+        { type: "world:lootPicked", dropId: this.dropId || undefined, loot_kind: "diamonds" },
+        "*",
+      );
+    } catch {
+      /* hors iframe */
+    }
   }
 
   private collectDroneLoot() {
@@ -1481,6 +1682,14 @@ export class GameScript {
     setBasket([...gameStore.state.basket, entry]);
     setFoundBanner(`Drone +${this.droneCharges} · clic pour voler`);
     this.postBasketEntry(entry);
+    try {
+      window.parent?.postMessage(
+        { type: "world:lootPicked", dropId: this.dropId || undefined, loot_kind: "drone" },
+        "*",
+      );
+    } catch {
+      /* hors iframe */
+    }
   }
 
   private postBasketEntry(entry: {
@@ -1547,35 +1756,191 @@ export class GameScript {
 
   /** Coffres de points · 3 / 7 / 14 selon le rayon URL · mesh pirate préchargé. */
   private placeDropChests() {
-    if (!this._player?.parent || this.chests.length > 0) return;
+    if (!this._player?.parent) {
+      if (this.chestSpawnTries < 20) {
+        this.chestSpawnTries += 1;
+        setTimeout(() => this.placeDropChests(), 150);
+      }
+      return;
+    }
+    const settledY = this._player.position.y;
+    if (
+      this.chestSpawnTries < 20 &&
+      (this.chestSpawnLastY === null || Math.abs(settledY - this.chestSpawnLastY) > 0.02)
+    ) {
+      this.chestSpawnLastY = settledY;
+      this.chestSpawnTries += 1;
+      setTimeout(() => this.placeDropChests(), 150);
+      return;
+    }
+    if (this.chests.length > 0) return;
     const origin = this._player.position;
-    const radius = typeof window === "undefined"
-      ? 100
-      : Number(new URLSearchParams(window.location.search).get("radius"));
-    const count = pointChestCountForRadius(Number.isFinite(radius) ? radius : 100);
-    const spots = this.chestRoofs
+    const radius = this.resolveChestRadiusM();
+    const count = pointChestCountForRadius(radius);
+    let spots = this.chestRoofs
       ? this.pickRoofSpots(this.chestRoofs, origin, count)
       : this.ringChestSpots(origin, count);
+    if (this.wantsFrontChest()) {
+      const front = this.frontChestSpot();
+      spots = [
+        front,
+        ...spots.filter(
+          (spot) => Math.hypot(spot.x - front.x, spot.z - front.z) > 4,
+        ),
+      ].slice(0, count);
+    }
     if (spots.length === 0) return;
-    void preloadPirateChest().then(() => {
-      if (!this._player?.parent || this.chests.length > 0) return;
-      spots.forEach((spot) => {
-        const mesh = this.chestMesh();
-        mesh.position.set(spot.x, spot.y, spot.z);
-        this._player?.parent?.add(mesh);
-        this.chests.push({ mesh, target: false, blows: 0, shake: 0 });
+    void Promise.all([preloadPirateChest(), preloadLootModels()]).then(() => {
+      if (this.chests.length > 0 || !this._player?.parent) return;
+      this.spawnPointChests(spots);
+    });
+  }
+
+  private spawnPointChests(spots: { x: number; y: number; z: number }[]) {
+    spots.forEach((spot) => {
+      const mesh = this.chestMesh();
+      mesh.position.set(spot.x, spot.y, spot.z);
+      this._player?.parent?.add(mesh);
+      this.chestSeq += 1;
+      this.chests.push({
+        id: `pc-${this.chestSeq}`,
+        mesh,
+        target: false,
+        blows: 0,
+        hp: this.chestMaxHp,
+        shake: 0,
       });
     });
+    this.announceChestStock();
+    this.maybeSpawnWantedChest();
+  }
+
+  /** Coffre cible · apparaît après le délai créateur, sans déplacer les coffres de points. */
+  private maybeSpawnWantedChest() {
+    if (!this.pickupMode || this.wantedSpawned || !this._player?.parent) return;
+    if (Date.now() < this.wantedAt) return;
+    const origin = this._player.position;
+    const spot = this.ringChestSpots(origin, 1)[0];
+    if (!spot) return;
+    const mesh = this.chestMesh();
+    mesh.position.set(spot.x, origin.y, spot.z);
+    this._player.parent.add(mesh);
+    this.chests.push({
+      id: "wanted-1",
+      mesh,
+      target: true,
+      blows: 0,
+      hp: this.chestMaxHp,
+      shake: 0,
+    });
+    this.wantedSpawned = true;
+    this.announceChestStock();
+  }
+
+  private bindLootTap() {
+    if (this.lootTapBound || typeof window === "undefined") return;
+    this.lootTapBound = true;
+    window.addEventListener("pointerdown", this.onLootPointerDown);
+    window.addEventListener("pointerup", this.onLootPointerUp);
+  }
+
+  private unbindLootTap() {
+    if (!this.lootTapBound || typeof window === "undefined") return;
+    this.lootTapBound = false;
+    window.removeEventListener("pointerdown", this.onLootPointerDown);
+    window.removeEventListener("pointerup", this.onLootPointerUp);
+  }
+
+  private onLootPointerDown = (event: PointerEvent) => {
+    this.lootPointer = { x: event.clientX, y: event.clientY, down: true };
+  };
+
+  private onLootPointerUp = (event: PointerEvent) => {
+    if (!this.lootPointer.down) return;
+    const moved = Math.hypot(event.clientX - this.lootPointer.x, event.clientY - this.lootPointer.y);
+    this.lootPointer.down = false;
+    if (moved > 14) return;
+    this.tryTapLoot(event.clientX, event.clientY);
+  };
+
+  /** Ramasse le diamant au sol si le tap le touche et que le joueur est à portée. */
+  private tryTapLoot(clientX: number, clientY: number) {
+    if (!this.pickupMode || !this._player) return;
+    const camera = Camera.current;
+    const canvas = document.querySelector("canvas");
+    if (!camera || !canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return;
+    this.lootNdc.set(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -((clientY - rect.top) / rect.height) * 2 + 1,
+    );
+    this.lootRay.setFromCamera(this.lootNdc, camera);
+    const diamonds = this.lootDrops.filter((drop) => drop.kind === "diamonds" && drop.target);
+    const hits = this.lootRay.intersectObjects(
+      diamonds.map((drop) => drop.mesh),
+      true,
+    );
+    const hit = hits[0]?.object;
+    if (!hit) return;
+    const index = this.lootDrops.findIndex((drop) => {
+      let node: Object3D | null = hit;
+      while (node) {
+        if (node === drop.mesh) return true;
+        node = node.parent;
+      }
+      return false;
+    });
+    if (index < 0) return;
+    const drop = this.lootDrops[index];
+    if (this._player.position.distanceTo(drop.mesh.position) > 4.2) return;
+    drop.mesh.parent?.remove(drop.mesh);
+    this.lootDrops.splice(index, 1);
+    this.collectDiamondPack(drop.diamonds);
+    this.openPodium();
+  }
+
+  /** Sentier Fond-Fenouillet (`map_demo_maison`) · aussi `dev_seed_maison` si ouvert. */
+  private wantsFrontChest() {
+    return this.dropId === "map_demo_maison" || this.dropId === "dev_seed_maison";
+  }
+
+  /** 1,5 m devant le personnage, au sol, pour voir le coffre dès l’arrivée. */
+  private frontChestSpot() {
+    const player = this._player!;
+    const forward = new Vector3(0, 0, -1).applyQuaternion(player.quaternion);
+    forward.y = 0;
+    if (forward.lengthSq() < 1e-6) forward.set(0, 0, -1);
+    forward.normalize();
+    return {
+      x: player.position.x + forward.x * 1.5,
+      y: player.position.y,
+      z: player.position.z + forward.z * 1.5,
+    };
+  }
+
+  /** URL monde, sinon rayon du lieu. `Number(null)` vaut 0 · ne pas le prendre pour 100 m. */
+  private resolveChestRadiusM() {
+    const raw =
+      typeof window === "undefined"
+        ? NaN
+        : Number(new URLSearchParams(window.location.search).get("radius"));
+    if (Number.isFinite(raw) && raw >= 100) return raw;
+    return this.placeRadiusM > 0 ? this.placeRadiusM : 100;
   }
 
   private ringChestSpots(
     origin: { x: number; y: number; z: number },
     count: number,
   ) {
+    const radius = this.resolveChestRadiusM();
+    const minDist = Math.max(10, Math.min(14, radius * 0.07));
+    const step = Math.max(4, Math.min(6, radius * 0.03));
+    const maxDist = Math.max(minDist, radius * 0.35);
     const spots: { x: number; y: number; z: number }[] = [];
     for (let i = 0; i < count; i += 1) {
       const angle = (i / count) * Math.PI * 2;
-      const dist = 14 + (i % 5) * 6;
+      const dist = Math.min(maxDist, minDist + (i % 5) * step);
       spots.push({
         x: origin.x + Math.cos(angle) * dist,
         y: origin.y + 0.35,
@@ -1622,6 +1987,7 @@ export class GameScript {
   /** GLB pirate (Quaternius) · fallback procédural dans `pirate-chest.ts`. */
   private chestMesh() {
     void preloadPirateChest();
+    void preloadLootModels();
     return makePirateChestMesh();
   }
 
@@ -1903,6 +2269,27 @@ export class GameScript {
     this.remoteAvatarsAttached = true;
   }
 
+  private attachPlayerLevelBadge() {
+    if (!this.space || this.lobby || typeof window === "undefined") return;
+    const raw = Number(new URLSearchParams(window.location.search).get("lvl"));
+    const level = Number.isFinite(raw) ? Math.max(1, Math.min(50, Math.round(raw))) : 1;
+    const badge = makePlayerBadge(this.breakerName || "Joueur", level);
+    if (!badge) return;
+    this.space.add(badge);
+    this.playerLevelBadge = badge;
+    this.syncPlayerLevelBadge();
+  }
+
+  private syncPlayerLevelBadge() {
+    if (!this.playerLevelBadge || !this._player) return;
+    this.playerLevelBadge.visible = !this.flying;
+    this.playerLevelBadge.position.set(
+      this._player.position.x,
+      this._player.position.y + 2.15,
+      this._player.position.z,
+    );
+  }
+
   onUpdate = (dt: number) => {
     // Sol des remotes · suit le sol du joueur à pied (pas le y drone).
     if (
@@ -1914,6 +2301,7 @@ export class GameScript {
       this.remoteAvatars.setGroundY(this._player.position.y);
     }
     this.remoteAvatars.update(dt);
+    this.syncPlayerLevelBadge();
     if (this.controlsActive && this.mover) {
       const v = this.mover.velocity;
       updateFootsteps(dt, this.mover.isMoving, this.mover.grounded, this.flying, Math.hypot(v.x, v.z));
@@ -1926,6 +2314,7 @@ export class GameScript {
       }
     }
     if (this.pickupMode && this._player) {
+      this.maybeSpawnWantedChest();
       const nearChest = this.nearestChest();
       const near = nearChest !== null;
       if (near !== this.pickaxeNear) {
@@ -1933,7 +2322,7 @@ export class GameScript {
         setPickaxe({
           pickaxe: true,
           pickaxeNear: near,
-          pickaxeBlowsLeft: nearChest ? Math.max(0, this.blowsNeeded() - nearChest.blows) : this.blowsNeeded(),
+          pickaxeBlowsLeft: nearChest ? this.hitsLeft(nearChest) : this.blowsNeeded(),
         });
       }
       for (const chest of this.chests) {
@@ -1993,7 +2382,12 @@ export class GameScript {
             drop.velocityY = 0;
           }
         }
+        if (drop.kind === "diamonds") {
+          drop.mesh.rotation.y += dt * 0.7;
+        }
         if (drop.ready > 0) continue;
+        // Diamant cible · ramassage au tap seulement.
+        if (drop.kind === "diamonds" && drop.target) continue;
         if (this._player.position.distanceTo(drop.mesh.position) >= PICKUP_REACH) continue;
         drop.mesh.parent?.remove(drop.mesh);
         this.lootDrops.splice(i, 1);

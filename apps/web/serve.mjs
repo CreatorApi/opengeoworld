@@ -131,7 +131,10 @@ function sanitizePlayers(text) {
     const lat = Number(player?.lat);
     const lng = Number(player?.lng);
     if (!username || !Number.isFinite(lat) || !Number.isFinite(lng)) return [];
-    return [{ username, lat, lng }];
+    const displayName = String(player?.displayName ?? username).replace(/[<>&]/g, '').trim().slice(0, 40) || username;
+    const levelRaw = Number(player?.level);
+    const level = Number.isFinite(levelRaw) ? Math.max(1, Math.min(50, Math.round(levelRaw))) : 1;
+    return [{ username, displayName, level, lat, lng }];
   });
 }
 
