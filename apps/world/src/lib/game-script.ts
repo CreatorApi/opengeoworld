@@ -18,9 +18,26 @@ import {
   createMoverAnimStateMachine,
 } from "@opengeoworld/engine/controls";
 import type { MoverAnimLocomotionState } from "@opengeoworld/engine/controls";
-import { BoxGeometry, ConeGeometry, CylinderGeometry, Euler, Group, Mesh, MeshStandardMaterial, Object3D, OctahedronGeometry, Quaternion, SphereGeometry, Vector3 } from "three";
+import {
+  BoxGeometry,
+  ConeGeometry,
+  CylinderGeometry,
+  DoubleSide,
+  Euler,
+  Group,
+  Mesh,
+  MeshStandardMaterial,
+  Object3D,
+  OctahedronGeometry,
+  Quaternion,
+  SphereGeometry,
+  Vector3,
+  type Material,
+} from "three";
 import { createDrone, type Drone } from "@/lib/drone";
-import { DRONE_LOOT_USE_SECONDS, rollDroneLoot } from "@/lib/droneLoot";
+import { DRONE_LOOT_USE_SECONDS } from "@/lib/droneLoot";
+import { pointChestCountForRadius, rollPointChestLoot } from "@/lib/pointChestLoot";
+import { makePirateChestMesh, preloadPirateChest } from "@/lib/pirate-chest";
 import { createWater, type Water } from "@/lib/water";
 import { createGame, BASE_PATH } from "@/lib/utils";
 import { DRONE_START_HEIGHT, loadCurrentPlace } from "@/lib/place";
@@ -368,8 +385,9 @@ export class GameScript {
       if (night) weatherHits += 1;
       this.chestHits = Math.max(1, weatherHits);
       this.pickaxePower = Number.isFinite(power) && power >= 1 ? Math.round(power) : 1;
+      const spectator = q.get("spectator") === "1";
       setPickaxe({
-        pickaxe: true,
+        pickaxe: !spectator,
         pickaxePower: this.pickaxePower,
         pickaxeBlowsLeft: this.blowsNeeded(),
         pickaxeNear: false,
@@ -527,6 +545,24 @@ export class GameScript {
       return;
     }
 
+    if (msg.type === "trosor:creatorTeleport" && this._player) {
+      const lat = Number(msg.lat);
+      const lng = Number(msg.lng);
+      const originLat = Number(new URLSearchParams(window.location.search).get("lat"));
+      const originLon = Number(new URLSearchParams(window.location.search).get("lon"));
+      if (Number.isFinite(lat) && Number.isFinite(lng) && Number.isFinite(originLat) && Number.isFinite(originLon)) {
+        const east = (lng - originLon) * 111320 * Math.cos((originLat * Math.PI) / 180);
+        const north = (lat - originLat) * 111320;
+        const next = this._player.position.clone();
+        next.x = east;
+        next.z = -north;
+        const body = (this._player as { rigidBody?: { teleport: (pos: typeof next, rot: unknown) => void } }).rigidBody;
+        if (body) body.teleport(next, this._player.quaternion);
+        else this._player.position.copy(next);
+      }
+      return;
+    }
+
     if (msg.type !== "world:fly" || !this.controlsActive) return;
     // iframe parent only for fly (évite le bruit RN).
     if (e.source != null && e.source !== window.parent) return;
@@ -591,8 +627,18 @@ export class GameScript {
    * | bottes    | leftFoot / rightFoot                         |
    * | pioche    | rightHand (heldPickaxe, hors de cette map)   |
    *
-   * Limite : overlays primitives (pas de skinning cloth) · approximatif mais animé.
+   * Fit : géométries ~corps VRM + scale catégorie (juste hors peau, pas tonneau).
+   * Réf. locale VRM (human ≈1) · head r≈0.11 · chest demi≈0.16 · bras r≈0.045 · jambe r≈0.065.
    */
+  /** Scale uniforme par catégorie · après géométrie « near body ». */
+  private static readonly GEAR_FIT = {
+    helmet: 1.06,
+    torso: 1.05,
+    sleeve: 1.07,
+    pants: 1.06,
+    boots: 1.08,
+  } as const;
+
   private syncGearToBones(loadout: {
     hands?: string | null;
     head?: string | null;
@@ -602,108 +648,139 @@ export class GameScript {
   }) {
     this.clearGearBonePieces();
     if (!this._player) return;
+    // Classe = GameScript (pas Game) · Game.GEAR_FIT plantait syncGearToBones
+    // dès qu’un vêtement était équipé · seule la pioche (hors GEAR_FIT) restait visible.
+    const fit = GameScript.GEAR_FIT;
 
-    // 1) Casque · calotte ouverte · visage / yeux libres.
-    if (loadout.head === "helmet") {
-      this.attachGearPiece("helmet", "head", this.makeHelmetMesh(), {
-        x: 0,
-        y: 0.06,
-        z: 0,
-      });
+    // 1) Casque · tout kind head.
+    if (loadout.head) {
+      this.attachGearPiece(
+        "helmet",
+        "head",
+        this.makeHelmetMesh(),
+        { x: 0, y: 0.055, z: 0 },
+        fit.helmet,
+      );
     }
 
-    // 2) T-shirt / manteau · chest (épaules→taille) + manches sur les bras.
-    // Proportions calées sur VRM human ~échelle 0.66 · tubes un peu plus larges que le mesh.
-    if (loadout.torso === "armor") {
-      const coatMat = new MeshStandardMaterial({
-        color: 0x34d399,
-        emissive: 0x065f46,
-        emissiveIntensity: 0.28,
-        roughness: 0.5,
-      });
-      // chest = centre du buste · descendre le volume pour couvrir jusqu’à la taille.
-      this.attachGearPiece("coatBody", "chest", this.makeCoatBody(coatMat), {
-        x: 0,
-        y: -0.12,
-        z: 0.02,
-      });
-      // Manches : centrées sur le segment d’os (Y négatif VRM).
-      this.attachGearPiece("coatLSleeve", "leftUpperArm", this.makeSleeve(coatMat, 0.28), {
-        x: 0,
-        y: -0.14,
-        z: 0,
-      });
-      this.attachGearPiece("coatRSleeve", "rightUpperArm", this.makeSleeve(coatMat, 0.28), {
-        x: 0,
-        y: -0.14,
-        z: 0,
-      });
-      this.attachGearPiece("coatLFore", "leftLowerArm", this.makeSleeve(coatMat, 0.22), {
-        x: 0,
-        y: -0.1,
-        z: 0,
-      });
-      this.attachGearPiece("coatRFore", "rightLowerArm", this.makeSleeve(coatMat, 0.22), {
-        x: 0,
-        y: -0.1,
-        z: 0,
-      });
+    // 2) Torse · tout item torso.
+    if (loadout.torso) {
+      const coatMat = this.hardenGearMaterial(
+        new MeshStandardMaterial({
+          color: 0x34d399,
+          emissive: 0x065f46,
+          emissiveIntensity: 0.1,
+          roughness: 0.5,
+        }),
+      );
+      this.attachGearPiece(
+        "coatBody",
+        "chest",
+        this.makeCoatBody(coatMat),
+        { x: 0, y: -0.12, z: 0.02 },
+        fit.torso,
+      );
+      this.attachGearPiece(
+        "coatLSleeve",
+        "leftUpperArm",
+        this.makeSleeve(coatMat, 0.28),
+        { x: 0, y: -0.14, z: 0 },
+        fit.sleeve,
+      );
+      this.attachGearPiece(
+        "coatRSleeve",
+        "rightUpperArm",
+        this.makeSleeve(coatMat, 0.28),
+        { x: 0, y: -0.14, z: 0 },
+        fit.sleeve,
+      );
+      this.attachGearPiece(
+        "coatLFore",
+        "leftLowerArm",
+        this.makeSleeve(coatMat, 0.22),
+        { x: 0, y: -0.1, z: 0 },
+        fit.sleeve,
+      );
+      this.attachGearPiece(
+        "coatRFore",
+        "rightLowerArm",
+        this.makeSleeve(coatMat, 0.22),
+        { x: 0, y: -0.1, z: 0 },
+        fit.sleeve,
+      );
     }
 
-    // 3) Pantalon · ceinture bassin + cuisses + mollets (bassin→chevilles).
-    if (loadout.legs === "pants") {
-      const pantsMat = new MeshStandardMaterial({
-        color: 0xa78bfa,
-        emissive: 0x4c1d95,
-        emissiveIntensity: 0.2,
-        roughness: 0.58,
-      });
-      this.attachGearPiece("pantsWaist", "hips", this.makePantsWaist(pantsMat), {
-        x: 0,
-        y: -0.02,
-        z: 0,
-      });
-      // Cuisses · rayon large pour envelopper le mesh jambe.
-      this.attachGearPiece("pantsL", "leftUpperLeg", this.makeLimbTube(pantsMat, 0.078, 0.4), {
-        x: 0,
-        y: -0.2,
-        z: 0,
-      });
-      this.attachGearPiece("pantsR", "rightUpperLeg", this.makeLimbTube(pantsMat, 0.078, 0.4), {
-        x: 0,
-        y: -0.2,
-        z: 0,
-      });
-      this.attachGearPiece("pantsLLow", "leftLowerLeg", this.makeLimbTube(pantsMat, 0.062, 0.36), {
-        x: 0,
-        y: -0.18,
-        z: 0,
-      });
-      this.attachGearPiece("pantsRLow", "rightLowerLeg", this.makeLimbTube(pantsMat, 0.062, 0.36), {
-        x: 0,
-        y: -0.18,
-        z: 0,
-      });
+    // 3) Pantalon · tout item legs.
+    if (loadout.legs) {
+      const pantsMat = this.hardenGearMaterial(
+        new MeshStandardMaterial({
+          color: 0xa78bfa,
+          emissive: 0x4c1d95,
+          emissiveIntensity: 0.1,
+          roughness: 0.58,
+        }),
+      );
+      this.attachGearPiece(
+        "pantsWaist",
+        "hips",
+        this.makePantsWaist(pantsMat),
+        { x: 0, y: -0.02, z: 0 },
+        fit.pants,
+      );
+      this.attachGearPiece(
+        "pantsL",
+        "leftUpperLeg",
+        this.makeLimbTube(pantsMat, 0.072, 0.4),
+        { x: 0, y: -0.2, z: 0 },
+        fit.pants,
+      );
+      this.attachGearPiece(
+        "pantsR",
+        "rightUpperLeg",
+        this.makeLimbTube(pantsMat, 0.072, 0.4),
+        { x: 0, y: -0.2, z: 0 },
+        fit.pants,
+      );
+      this.attachGearPiece(
+        "pantsLLow",
+        "leftLowerLeg",
+        this.makeLimbTube(pantsMat, 0.058, 0.36),
+        { x: 0, y: -0.18, z: 0 },
+        fit.pants,
+      );
+      this.attachGearPiece(
+        "pantsRLow",
+        "rightLowerLeg",
+        this.makeLimbTube(pantsMat, 0.058, 0.36),
+        { x: 0, y: -0.18, z: 0 },
+        fit.pants,
+      );
     }
 
-    // 4) Bottes · un pied = un bone.
-    if (loadout.feet === "boots") {
-      const bootMat = new MeshStandardMaterial({
-        color: 0x38bdf8,
-        emissive: 0x075985,
-        emissiveIntensity: 0.28,
-        roughness: 0.5,
-      });
-      this.attachGearPiece("bootL", "leftFoot", this.makeBoot(bootMat), {
-        x: 0,
-        y: -0.01,
-        z: 0.05,
-      });
-      this.attachGearPiece("bootR", "rightFoot", this.makeBoot(bootMat), {
-        x: 0,
-        y: -0.01,
-        z: 0.05,
-      });
+    // 4) Bottes · tout item feet.
+    if (loadout.feet) {
+      const bootMat = this.hardenGearMaterial(
+        new MeshStandardMaterial({
+          color: 0x38bdf8,
+          emissive: 0x075985,
+          emissiveIntensity: 0.1,
+          roughness: 0.5,
+        }),
+      );
+      this.attachGearPiece(
+        "bootL",
+        "leftFoot",
+        this.makeBoot(bootMat),
+        { x: 0, y: -0.01, z: 0.05 },
+        fit.boots,
+      );
+      this.attachGearPiece(
+        "bootR",
+        "rightFoot",
+        this.makeBoot(bootMat),
+        { x: 0, y: -0.01, z: 0.05 },
+        fit.boots,
+      );
     }
   }
 
@@ -718,15 +795,79 @@ export class GameScript {
     }
   }
 
+  /**
+   * Cause réelle du « transparent » :
+   * pas de GLB vêtements · coques primitives trop petites / rentrées dans le
+   * mesh VRM (déjà habillé) → peau visible à travers = faux alpha.
+   * polygonOffset seul ne suffit pas · il faut une coque opaque HORS du corps.
+   */
+  private hardenGearMaterial(mat: MeshStandardMaterial): MeshStandardMaterial {
+    mat.transparent = false;
+    mat.opacity = 1;
+    mat.alphaTest = 0;
+    mat.depthTest = true;
+    mat.depthWrite = true;
+    mat.side = DoubleSide;
+    mat.polygonOffset = true;
+    mat.polygonOffsetFactor = -4;
+    mat.polygonOffsetUnits = -4;
+    // Émissif fort = look « fantôme » / semi-transparent.
+    if (mat.emissiveIntensity > 0.12) mat.emissiveIntensity = 0.1;
+    mat.needsUpdate = true;
+    return mat;
+  }
+
+  /** Force opaque sur tout matériau (Standard / autre) · arbre complet. */
+  private forceOpaqueMaterial(entry: Material) {
+    const m = entry as MeshStandardMaterial & {
+      transparent?: boolean;
+      opacity?: number;
+      depthWrite?: boolean;
+      depthTest?: boolean;
+      alphaTest?: number;
+      side?: number;
+      needsUpdate?: boolean;
+    };
+    if (typeof m.transparent === "boolean") m.transparent = false;
+    if (typeof m.opacity === "number") m.opacity = 1;
+    if (typeof m.alphaTest === "number") m.alphaTest = 0;
+    if (typeof m.depthWrite === "boolean") m.depthWrite = true;
+    if (typeof m.depthTest === "boolean") m.depthTest = true;
+    if ("side" in m) m.side = DoubleSide;
+    if (entry instanceof MeshStandardMaterial) {
+      this.hardenGearMaterial(entry);
+    } else {
+      m.needsUpdate = true;
+    }
+  }
+
+  private finalizeGearMesh(root: Group) {
+    root.traverse((obj) => {
+      const mesh = obj as Mesh;
+      if (!mesh.isMesh) return;
+      mesh.renderOrder = 25;
+      mesh.frustumCulled = true;
+      const mats = Array.isArray(mesh.material)
+        ? mesh.material
+        : [mesh.material];
+      for (const entry of mats) {
+        if (entry) this.forceOpaqueMaterial(entry);
+      }
+    });
+  }
+
   private attachGearPiece(
     id: string,
     boneName: string,
     mesh: Group,
     local: { x: number; y: number; z: number },
+    fitScale: number,
   ) {
     const bone = this.resolveBone(boneName);
     mesh.position.set(local.x, local.y, local.z);
+    mesh.scale.multiplyScalar(fitScale);
     mesh.name = `gear_${id}`;
+    this.finalizeGearMesh(mesh);
     if (bone) {
       bone.add(mesh);
     } else {
@@ -736,97 +877,81 @@ export class GameScript {
     this.gearBonePieces.set(id, mesh);
   }
 
-  /**
-   * Casque mineur ouvert : calotte (hémisphère haut) + bord avant.
-   * Le bas du visage / yeux restent libres (phi limité · pas de sphère pleine).
-   */
+  /** Casque · calotte ~tête VRM (r≈0.11) · juste au-dessus. */
   private makeHelmetMesh(): Group {
     const group = new Group();
-    const mat = new MeshStandardMaterial({
-      color: 0xfbbf24,
-      emissive: 0xb45309,
-      emissiveIntensity: 0.4,
-      roughness: 0.42,
-      metalness: 0.22,
-    });
-    // phiLength ≈ 0.48π → uniquement le dessus du crâne.
-    const dome = new Mesh(
-      new SphereGeometry(0.125, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.48),
-      mat,
-    );
-    dome.position.y = 0.04;
-    dome.renderOrder = 2;
-    // Visière / bord · au-dessus du front, pas devant les yeux.
-    const brim = new Mesh(
-      new BoxGeometry(0.2, 0.02, 0.08),
+    const mat = this.hardenGearMaterial(
       new MeshStandardMaterial({
-        color: 0xf59e0b,
+        color: 0xfbbf24,
         emissive: 0xb45309,
-        emissiveIntensity: 0.28,
-        roughness: 0.5,
+        emissiveIntensity: 0.1,
+        roughness: 0.42,
+        metalness: 0.22,
       }),
     );
-    brim.position.set(0, 0.01, 0.09);
-    // Protège-oreilles fins (côtés) · n’occultent pas le visage.
-    const earMat = mat;
-    const leftEar = new Mesh(new BoxGeometry(0.02, 0.06, 0.06), earMat);
-    leftEar.position.set(-0.11, -0.01, 0);
-    const rightEar = new Mesh(new BoxGeometry(0.02, 0.06, 0.06), earMat);
-    rightEar.position.set(0.11, -0.01, 0);
+    const dome = new Mesh(
+      new SphereGeometry(0.132, 18, 12, 0, Math.PI * 2, 0, Math.PI * 0.52),
+      mat,
+    );
+    dome.position.y = 0.045;
+    const brim = new Mesh(
+      new BoxGeometry(0.22, 0.022, 0.085),
+      this.hardenGearMaterial(
+        new MeshStandardMaterial({
+          color: 0xf59e0b,
+          emissive: 0xb45309,
+          emissiveIntensity: 0.08,
+          roughness: 0.5,
+        }),
+      ),
+    );
+    brim.position.set(0, 0.012, 0.09);
+    const leftEar = new Mesh(new BoxGeometry(0.022, 0.065, 0.065), mat);
+    leftEar.position.set(-0.12, -0.01, 0);
+    const rightEar = new Mesh(new BoxGeometry(0.022, 0.065, 0.065), mat);
+    rightEar.position.set(0.12, -0.01, 0);
     group.add(dome, brim, leftEar, rightEar);
     return group;
   }
 
-  /**
-   * T-shirt / manteau collé au buste VRM.
-   * Épaules plus larges, taille plus étroite, longueur jusqu’aux hanches.
-   * scale Z réduit pour coller au thorax (pas un tonneau).
-   */
+  /** Plastron · épouse le thorax (demi-largeur cible ≈0.17–0.19 après fit). */
   private makeCoatBody(mat: MeshStandardMaterial): Group {
     const group = new Group();
-    // Haut (épaules / poitrine)
-    const chest = new Mesh(new CylinderGeometry(0.13, 0.11, 0.22, 14), mat);
-    chest.scale.set(1.35, 1, 0.72);
-    chest.position.y = 0.1;
-    // Bas (ventre → taille)
-    const belly = new Mesh(new CylinderGeometry(0.11, 0.125, 0.2, 14), mat);
-    belly.scale.set(1.25, 1, 0.7);
-    belly.position.y = -0.1;
-    // Ourlet léger sur les hanches
-    const hem = new Mesh(new CylinderGeometry(0.13, 0.135, 0.06, 14), mat);
-    hem.scale.set(1.3, 1, 0.75);
-    hem.position.y = -0.22;
-    // Col ras-du-cou
-    const collar = new Mesh(new CylinderGeometry(0.07, 0.08, 0.04, 12), mat);
-    collar.scale.set(1.2, 1, 0.85);
-    collar.position.set(0, 0.22, 0.01);
+    const chest = new Mesh(new CylinderGeometry(0.135, 0.118, 0.24, 16), mat);
+    // Z un peu moins plat que l’original (0.72) · sans tonneau (1.05).
+    chest.scale.set(1.38, 1, 0.82);
+    chest.position.y = 0.09;
+    const belly = new Mesh(new CylinderGeometry(0.118, 0.13, 0.22, 16), mat);
+    belly.scale.set(1.3, 1, 0.8);
+    belly.position.y = -0.11;
+    const hem = new Mesh(new CylinderGeometry(0.132, 0.138, 0.07, 16), mat);
+    hem.scale.set(1.32, 1, 0.82);
+    hem.position.y = -0.24;
+    const collar = new Mesh(new CylinderGeometry(0.075, 0.085, 0.045, 12), mat);
+    collar.scale.set(1.22, 1, 0.9);
+    collar.position.set(0, 0.22, 0.015);
     group.add(chest, belly, hem, collar);
     return group;
   }
 
-  /** Manche cylindrique le long de l’os du bras (axe Y local VRM). */
+  /** Manches · r≈0.055–0.058 (bras VRM ≈0.045). */
   private makeSleeve(mat: MeshStandardMaterial, length: number): Group {
     const group = new Group();
-    const sleeve = new Mesh(
-      new CylinderGeometry(0.052, 0.048, length, 12),
-      mat,
-    );
-    group.add(sleeve);
+    group.add(new Mesh(new CylinderGeometry(0.058, 0.052, length, 12), mat));
     return group;
   }
 
-  /** Ceinture / bassin · relie les deux jambes du pantalon. */
   private makePantsWaist(mat: MeshStandardMaterial): Group {
     const group = new Group();
-    const waist = new Mesh(new CylinderGeometry(0.14, 0.15, 0.1, 14), mat);
-    waist.scale.set(1.15, 1, 0.78);
+    const waist = new Mesh(new CylinderGeometry(0.145, 0.155, 0.11, 14), mat);
+    waist.scale.set(1.18, 1, 0.85);
     group.add(waist);
     return group;
   }
 
+  /** Tubes jambe · radius déjà proche du limb · pas de ×1.45. */
   private makeLimbTube(mat: MeshStandardMaterial, radius: number, length: number): Group {
     const group = new Group();
-    // Légère conicité · plus large en haut (cuisse / mollet).
     group.add(
       new Mesh(new CylinderGeometry(radius * 0.92, radius, length, 12), mat),
     );
@@ -835,12 +960,12 @@ export class GameScript {
 
   private makeBoot(mat: MeshStandardMaterial): Group {
     const group = new Group();
-    const ankle = new Mesh(new CylinderGeometry(0.045, 0.05, 0.08, 10), mat);
+    const ankle = new Mesh(new CylinderGeometry(0.05, 0.055, 0.09, 10), mat);
     ankle.position.y = 0.03;
-    const sole = new Mesh(new BoxGeometry(0.095, 0.032, 0.17), mat);
-    sole.position.set(0, -0.015, 0.035);
-    const toe = new Mesh(new BoxGeometry(0.085, 0.038, 0.07), mat);
-    toe.position.set(0, -0.005, 0.1);
+    const sole = new Mesh(new BoxGeometry(0.105, 0.036, 0.185), mat);
+    sole.position.set(0, -0.015, 0.04);
+    const toe = new Mesh(new BoxGeometry(0.095, 0.042, 0.078), mat);
+    toe.position.set(0, -0.005, 0.11);
     group.add(ankle, sole, toe);
     return group;
   }
@@ -911,7 +1036,6 @@ export class GameScript {
     if (!this.controlsActive || this.lobby) return;
     if (!this.pickupMode) return;
     if (this.droneCharges <= 0) return;
-    if (this.powerLeft > 0) return;
     this.droneCharges -= 1;
     setDroneCharges(this.droneCharges);
     this.grantPickup("fly");
@@ -1197,17 +1321,8 @@ export class GameScript {
       });
     }
 
-    // Pack diamants (toujours).
-    this.spawnLootDrop(parent, origin, {
-      kind: "diamonds",
-      target: chest.target,
-      diamonds: this.packDiamonds,
-      offsetX: 0,
-      offsetZ: 0,
-    });
-
-    // Drone butin · rareté = f(nombre de coffres sur la map au moment de la casse).
-    if (rollDroneLoot(chestsBeforeSmash)) {
+    const loot = rollPointChestLoot();
+    if (loot.kind === "drone") {
       this.spawnLootDrop(parent, origin, {
         kind: "drone",
         target: false,
@@ -1215,7 +1330,38 @@ export class GameScript {
         offsetX: 0.55,
         offsetZ: -0.35,
       });
+    } else if (loot.kind === "ranking_points") {
+      const pts = loot.rankingPoints ?? 0;
+      this.scorePoints += pts;
+      setFoundBanner(`+${pts} pts classement`);
+      // Pont RN · classement mondial (masquer rang profil ≠ retirer du board).
+      try {
+        window.parent?.postMessage(
+          {
+            type: "world:rankingPoints",
+            points: pts,
+            dropId: this.dropId || undefined,
+            username: this.breakerUsername || this.breakerName || undefined,
+          },
+          "*",
+        );
+      } catch {
+        /* hors iframe */
+      }
+    } else {
+      setFoundBanner(loot.kind === "speed_pct" ? "Vitesse +10 %" : "Force +10 %");
     }
+    void chestsBeforeSmash;
+    this.respawnPointChest(parent, origin);
+  }
+
+  private respawnPointChest(parent: Object3D, from: Vector3) {
+    const mesh = this.chestMesh();
+    const angle = Math.random() * Math.PI * 2;
+    const dist = 10 + Math.random() * 16;
+    mesh.position.set(from.x + Math.cos(angle) * dist, from.y, from.z + Math.sin(angle) * dist);
+    parent.add(mesh);
+    this.chests.push({ mesh, target: false, blows: 0, shake: 0 });
   }
 
   private spawnLootDrop(
@@ -1333,7 +1479,7 @@ export class GameScript {
       kind: "drone" as const,
     };
     setBasket([...gameStore.state.basket, entry]);
-    setFoundBanner(`Drone trouvé · ${this.droneCharges} charge(s) · clic pour voler`);
+    setFoundBanner(`Drone +${this.droneCharges} · clic pour voler`);
     this.postBasketEntry(entry);
   }
 
@@ -1399,36 +1545,51 @@ export class GameScript {
     setChestFound(false);
   }
 
-  /** Three identical chests. One is the creator lot. The choice is not shown. */
+  /** Coffres de points · 3 / 7 / 14 selon le rayon URL · mesh pirate préchargé. */
   private placeDropChests() {
     if (!this._player?.parent || this.chests.length > 0) return;
     const origin = this._player.position;
+    const radius = typeof window === "undefined"
+      ? 100
+      : Number(new URLSearchParams(window.location.search).get("radius"));
+    const count = pointChestCountForRadius(Number.isFinite(radius) ? radius : 100);
     const spots = this.chestRoofs
-      ? this.pickRoofSpots(this.chestRoofs, origin)
-      : [
-          { x: origin.x + 26, y: origin.y + 0.35, z: origin.z + 22 },
-          { x: origin.x - 32, y: origin.y + 0.35, z: origin.z + 20 },
-          { x: origin.x + 18, y: origin.y + 0.35, z: origin.z - 36 },
-        ];
+      ? this.pickRoofSpots(this.chestRoofs, origin, count)
+      : this.ringChestSpots(origin, count);
     if (spots.length === 0) return;
-    const seed = typeof window === "undefined"
-      ? "montmartre"
-      : new URLSearchParams(window.location.search).get("drop") || "montmartre";
-    let hash = 0;
-    for (let i = 0; i < seed.length; i += 1) hash = (hash * 33 + seed.charCodeAt(i)) >>> 0;
-    const target = hash % spots.length;
-    spots.forEach((spot, index) => {
-      const mesh = this.chestMesh();
-      mesh.position.set(spot.x, spot.y, spot.z);
-      this._player?.parent?.add(mesh);
-      this.chests.push({ mesh, target: index === target, blows: 0, shake: 0 });
+    void preloadPirateChest().then(() => {
+      if (!this._player?.parent || this.chests.length > 0) return;
+      spots.forEach((spot) => {
+        const mesh = this.chestMesh();
+        mesh.position.set(spot.x, spot.y, spot.z);
+        this._player?.parent?.add(mesh);
+        this.chests.push({ mesh, target: false, blows: 0, shake: 0 });
+      });
     });
+  }
+
+  private ringChestSpots(
+    origin: { x: number; y: number; z: number },
+    count: number,
+  ) {
+    const spots: { x: number; y: number; z: number }[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const angle = (i / count) * Math.PI * 2;
+      const dist = 14 + (i % 5) * 6;
+      spots.push({
+        x: origin.x + Math.cos(angle) * dist,
+        y: origin.y + 0.35,
+        z: origin.z + Math.sin(angle) * dist,
+      });
+    }
+    return spots;
   }
 
   /** Up to three roofs, spread apart, already filtered to a single jump from a ledge. */
   private pickRoofSpots(
     roofs: { x: number; y: number; z: number }[],
     origin: { x: number; z: number },
+    want = 3,
   ) {
     const limit = this.walkLimit;
     const pool = roofs.filter((roof) => {
@@ -1444,41 +1605,24 @@ export class GameScript {
     for (const roof of ranked) {
       if (chosen.some((spot) => Math.hypot(spot.x - roof.x, spot.z - roof.z) < 10)) continue;
       chosen.push({ x: roof.x, y: roof.y + 0.35, z: roof.z });
-      if (chosen.length === 3) break;
+      if (chosen.length === want) break;
+    }
+    if (chosen.length < want) {
+      return [
+        ...chosen,
+        ...this.ringChestSpots(
+          { x: origin.x, y: chosen[0]?.y ?? 0.35, z: origin.z },
+          want - chosen.length,
+        ),
+      ];
     }
     return chosen;
   }
 
-  /** Wood body, domed lid, two iron bands and a lock. Same size as the old gold box. */
+  /** GLB pirate (Quaternius) · fallback procédural dans `pirate-chest.ts`. */
   private chestMesh() {
-    const group = new Group();
-    const wood = new MeshStandardMaterial({ color: 0x8b5a2b, roughness: 0.78 });
-    const lidWood = new MeshStandardMaterial({ color: 0x6e431f, roughness: 0.8 });
-    const iron = new MeshStandardMaterial({ color: 0xb7bdc6, metalness: 0.72, roughness: 0.32 });
-    const hole = new MeshStandardMaterial({ color: 0x1c2024, metalness: 0.4, roughness: 0.5 });
-
-    const body = new Mesh(new BoxGeometry(0.9, 0.34, 0.55), wood);
-    body.position.y = -0.105;
-    const lid = new Mesh(new SphereGeometry(0.27, 12, 8, 0, Math.PI * 2, 0, Math.PI / 2), lidWood);
-    lid.scale.set(1.62, 0.78, 0.98);
-    lid.position.y = 0.065;
-    group.add(body, lid);
-
-    for (const x of [-0.22, 0.22]) {
-      const band = new Mesh(new BoxGeometry(0.055, 0.36, 0.58), iron);
-      band.position.set(x, -0.1, 0);
-      const lidBand = new Mesh(new BoxGeometry(0.05, 0.14, 0.46), iron);
-      lidBand.position.set(x, 0.15, 0);
-      group.add(band, lidBand);
-    }
-
-    const plate = new Mesh(new BoxGeometry(0.14, 0.16, 0.04), iron);
-    plate.position.set(0, -0.06, 0.29);
-    const keyhole = new Mesh(new CylinderGeometry(0.018, 0.018, 0.05, 8), hole);
-    keyhole.rotation.x = Math.PI / 2;
-    keyhole.position.set(0, -0.05, 0.31);
-    group.add(plate, keyhole);
-    return group;
+    void preloadPirateChest();
+    return makePirateChestMesh();
   }
 
   /** A wooden handle, a metal collar, and two points. Built in metres, grip at the origin. */
@@ -1733,11 +1877,14 @@ export class GameScript {
   }
 
   private grantPickup(kind: "sprint" | "fly") {
-    this.powerKind = kind;
-    // Drone butin · `DRONE_LOOT_USE_SECONDS` (calibrable · ne pas changer sans validation).
     const seconds = kind === "fly" ? DRONE_LOOT_USE_SECONDS : SPRINT_PICKUP_SECONDS;
-    this.powerLeft = seconds;
-    setGroundPower(seconds, kind);
+    if (kind === "fly" && this.powerKind === "fly" && this.powerLeft > 0) {
+      this.powerLeft += seconds;
+    } else {
+      this.powerKind = kind;
+      this.powerLeft = seconds;
+    }
+    setGroundPower(Math.ceil(this.powerLeft), kind);
     if (kind === "fly") this.setFlyingState(true);
   }
 
@@ -1746,6 +1893,7 @@ export class GameScript {
     if (!this.space || !this._player) return;
     const groundY = this._player.position.y ?? 0;
     const scale = this._player.scale?.x ?? 0.66;
+    // Remotes = AvatarComponent VRM · même offset face que Mover (atan2 + π).
     this.remoteAvatars.attach({
       space: this.space,
       groundY,
